@@ -25,6 +25,7 @@ import ceui.lisa.database.DownloadEntity;
 import ceui.lisa.database.DownloadingEntity;
 import ceui.lisa.download.DownloadFileFactory;
 import ceui.lisa.download.DownloadProgress;
+import ceui.lisa.download.ExifTagsWriter;
 import ceui.lisa.download.MediaStoreUtil;
 import ceui.lisa.helper.Android10DownloadFactory22;
 import ceui.lisa.helper.SAFactory;
@@ -1011,6 +1012,9 @@ public class Manager {
             }
 
             try { factory.finishWrite(); } catch (Throwable t) { Common.showLog("[DL] finishWrite failed: " + t); }
+            // 文件已完整落盘：把 tag 写入 JPEG 的 EXIF Keywords 字段（设置开启时生效）。
+            // 必须在 finishWrite 之后、broadcast 之前；失败不影响已成功的下载。
+            try { ExifTagsWriter.writeTagsIfEnabled(mContext, targetUri, downloadItem); } catch (Throwable t) { Common.showLog("[DL] ExifTagsWriter failed: " + t); }
             try { complete(downloadItem, true); } catch (Throwable t) { Common.showLog("[DL] complete(success) failed: " + t); }
 
             // 广播放第二个 Runnable，跟 content.remove 顺序保留（main thread FIFO）。

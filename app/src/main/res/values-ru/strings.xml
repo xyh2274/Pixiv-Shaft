@@ -832,6 +832,8 @@
     <string name="theme_nowUsing">(используется)</string>
     <string name="core_string_novel_marker">Метки</string>
     <string name="toast_download_result">Показывать уведомление после завершения загрузки</string>
+    <string name="setting_tags_to_exif">Записывать теги в EXIF при загрузке</string>
+    <string name="setting_tags_to_exif_desc">Записывает теги произведения в поле EXIF Keywords изображения JPEG (только для JPEG)</string>
     <string name="title_home">Home</string>
     <string name="show_reply">Показать ответы</string>
     <string name="comments">Комментарии</string>

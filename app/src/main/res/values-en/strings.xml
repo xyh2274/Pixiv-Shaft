@@ -832,6 +832,8 @@
     <string name="theme_nowUsing">(In use)</string>
     <string name="core_string_novel_marker">Markers</string>
     <string name="toast_download_result">Show an in-app notice when downloads complete</string>
+    <string name="setting_tags_to_exif">Write tags to EXIF on download</string>
+    <string name="setting_tags_to_exif_desc">Write the artwork\'s tags into the JPEG EXIF Keywords field (JPEG only)</string>
     <string name="title_home">Home</string>
     <string name="show_reply">Show replies</string>
     <string name="comments">Comments</string>

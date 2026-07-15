@@ -303,6 +303,19 @@ public class FragmentSettingsDownload extends SettingsPageFragment<FragmentSetti
         baseBind.toastDownloadResultRela.setOnClickListener(v ->
                 baseBind.toastDownloadResult.performClick());
 
+        // 下载图片时将 tag 写入 EXIF 的 Keywords 中作为标签
+        baseBind.tagsToExif.setChecked(Shaft.sSettings.isTagsToExif());
+        baseBind.tagsToExif.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                Shaft.sSettings.setTagsToExif(isChecked);
+                Common.showToast(getString(R.string.string_428), 2);
+                Local.setSettings(Shaft.sSettings);
+            }
+        });
+        baseBind.tagsToExifRela.setOnClickListener(v ->
+                baseBind.tagsToExif.performClick());
+
         //下载限制类型
         final String[] DOWNLOAD_START_TYPE_NAMES = new String[]{
                 getString(DownloadLimitTypeUtil.DOWNLOAD_START_TYPE_IDS[0]),

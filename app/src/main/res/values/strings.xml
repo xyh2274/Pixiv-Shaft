@@ -858,6 +858,8 @@
     <string name="theme_nowUsing">（正在使用）</string>
     <string name="core_string_novel_marker">小说书签</string>
     <string name="toast_download_result">下载完成App内提示</string>
+    <string name="setting_tags_to_exif">下载时写入标签到EXIF</string>
+    <string name="setting_tags_to_exif_desc">将作品的 tag 写入 JPEG 图片的 EXIF Keywords 字段（仅对 JPEG 生效）</string>
     <string name="title_home" translatable="false">Home</string>
     <string name="show_reply">查看回复</string>
     <string name="comments">评论</string>

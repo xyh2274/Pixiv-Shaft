@@ -230,6 +230,8 @@ public class Settings {
 
     private boolean toastDownloadResult = true; // 默认提示下载结果
 
+    private boolean tagsToExif = false; // 下载图片时将 tag 写入 EXIF 的 Keywords 中作为标签
+
     private transient boolean r18FilterTempEnableInitialed = false;
     private transient boolean r18FilterTempEnable = false; // 临时开启R18内容过滤
 
@@ -280,6 +282,14 @@ public class Settings {
 
     public void setToastDownloadResult(boolean toastDownloadResult) {
         this.toastDownloadResult = toastDownloadResult;
+    }
+
+    public boolean isTagsToExif() {
+        return tagsToExif;
+    }
+
+    public void setTagsToExif(boolean tagsToExif) {
+        this.tagsToExif = tagsToExif;
     }
 
     public int getDownloadWay() {

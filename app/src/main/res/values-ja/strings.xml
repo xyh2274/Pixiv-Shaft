@@ -832,6 +832,8 @@
     <string name="theme_nowUsing">（使用中）</string>
     <string name="core_string_novel_marker">しおり</string>
     <string name="toast_download_result">ダウンロード完了時に通知</string>
+    <string name="setting_tags_to_exif">ダウンロード時にEXIFへタグを書き込む</string>
+    <string name="setting_tags_to_exif_desc">作品のタグを JPEG 画像の EXIF Keywords フィールドに書き込みます（JPEG のみ）</string>
     <string name="title_home">Home</string>
     <string name="show_reply">返信を表示</string>
     <string name="comments">コメント</string>

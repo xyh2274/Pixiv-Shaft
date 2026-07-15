@@ -832,6 +832,8 @@
     <string name="theme_nowUsing">(Kullanılıyor)</string>
     <string name="core_string_novel_marker">Roman yer imi</string>
     <string name="toast_download_result">İndirme tamamlanınca uygulama içinde bildirim göster</string>
+    <string name="setting_tags_to_exif">İndirme sırasında etiketleri EXIF\'e yaz</string>
+    <string name="setting_tags_to_exif_desc">Eserin etiketlerini JPEG görüntüsünün EXIF Keywords alanına yazar (yalnızca JPEG)</string>
     <string name="title_home">Home</string>
     <string name="show_reply">Yanıtları göster</string>
     <string name="comments">Yorumlar</string>

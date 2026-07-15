@@ -832,6 +832,8 @@
     <string name="theme_nowUsing">(사용 중)</string>
     <string name="core_string_novel_marker">책갈피</string>
     <string name="toast_download_result">다운로드 완료 시 앱 내 알림 표시</string>
+    <string name="setting_tags_to_exif">다운로드 시 EXIF에 태그 작성</string>
+    <string name="setting_tags_to_exif_desc">작품의 태그를 JPEG 이미지의 EXIF Keywords 필드에 기록합니다 (JPEG 전용)</string>
     <string name="title_home">Home</string>
     <string name="show_reply">답글 보기</string>
     <string name="comments">댓글</string>
