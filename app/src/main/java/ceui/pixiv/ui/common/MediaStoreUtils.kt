@@ -14,6 +14,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import ceui.lisa.R
 import ceui.lisa.utils.Common
+import ceui.lisa.models.IllustsBean
 import com.blankj.utilcode.util.ImageUtils
 import com.hjq.toast.ToastUtils
 import timber.log.Timber
@@ -36,6 +37,10 @@ private fun mimeFromName(name: String): String {
 }
 
 fun saveImageToGallery(context: Context, imageFile: File, displayName: String) {
+    saveImageToGallery(context, imageFile, displayName, null)
+}
+
+fun saveImageToGallery(context: Context, imageFile: File, displayName: String, illust: IllustsBean?) {
     runCatching {
         val handle = ceui.pixiv.download.DownloadsRegistry.downloads.openRaw(
             ceui.pixiv.download.model.Bucket.Illust,
@@ -53,6 +58,10 @@ fun saveImageToGallery(context: Context, imageFile: File, displayName: String) {
         // MediaStore writes and triggers MediaScanner for SAF / legacy paths.
         // Without this, gallery apps may not see the image until next rescan.
         handle.onFinish()
+        // EXIF 元数据写入（JPEG/PNG/WebP），illust 非空且开关开启时生效
+        if (illust != null) {
+            ceui.pixiv.utils.ExifWriter.writeToFile(imageFile, illust)
+        }
         ToastUtils.show(context.getString(R.string.string_181))
     }.onFailure { ex ->
         when (ex) {

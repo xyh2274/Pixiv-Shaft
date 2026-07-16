@@ -268,6 +268,9 @@ public class Settings {
     // 关闭时所有相关 UI（详情页匹配框/长按菜单项/管理页入口/自动导入/自动勾选）完全隐藏
     private boolean synonymDictEnabled = false;
 
+    // 下载图片时写入 EXIF 元数据（画师、作品 ID、标签等），支持 JPEG/PNG/WebP，默认关闭
+    private boolean writeExif = false;
+
     /** @deprecated legacy display-name language；仅供 AppLocalesBootstrap 一次性迁移读取，请使用 {@link ceui.pixiv.i18n.AppLocales}。 */
     @Deprecated
     public String getAppLanguage() {
@@ -280,6 +283,14 @@ public class Settings {
 
     public void setToastDownloadResult(boolean toastDownloadResult) {
         this.toastDownloadResult = toastDownloadResult;
+    }
+
+    public boolean isWriteExif() {
+        return writeExif;
+    }
+
+    public void setWriteExif(boolean writeExif) {
+        this.writeExif = writeExif;
     }
 
     public int getDownloadWay() {

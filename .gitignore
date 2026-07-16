@@ -16,3 +16,7 @@
 ncnn.zip
 .kotlin/
 .claude/scheduled_tasks.lock
+
+# Firebase / 测试文件
+app/google-services.json
+达妮娅_146850680.png

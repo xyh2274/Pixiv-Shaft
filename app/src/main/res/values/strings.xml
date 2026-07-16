@@ -858,6 +858,8 @@
     <string name="theme_nowUsing">（正在使用）</string>
     <string name="core_string_novel_marker">小说书签</string>
     <string name="toast_download_result">下载完成App内提示</string>
+    <string name="write_exif_title">写入EXIF元数据</string>
+    <string name="write_exif_desc">保存图片时写入画师、作品ID、标签等信息（JPEG/PNG/WebP）</string>
     <string name="title_home" translatable="false">Home</string>
     <string name="show_reply">查看回复</string>
     <string name="comments">评论</string>

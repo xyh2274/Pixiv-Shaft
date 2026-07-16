@@ -1010,7 +1010,16 @@ public class Manager {
                 downloadEntity = null;
             }
 
+            // EXIF 元数据写入（JPEG/PNG/WebP），必须在 finishWrite() 之前执行：
+            // finishWrite() 会清除 MediaStore 的 IS_PENDING 标志，之后 content:// Uri 变为只读。
+            try {
+                ceui.pixiv.utils.ExifWriter.writeToUri(
+                        context, factory.getFileUri(),
+                        downloadItem.getName(), downloadItem.getIllust());
+            } catch (Throwable t) { Common.showLog("[DL] EXIF write failed: " + t); }
+
             try { factory.finishWrite(); } catch (Throwable t) { Common.showLog("[DL] finishWrite failed: " + t); }
+
             try { complete(downloadItem, true); } catch (Throwable t) { Common.showLog("[DL] complete(success) failed: " + t); }
 
             // 广播放第二个 Runnable，跟 content.remove 顺序保留（main thread FIFO）。

@@ -195,6 +195,10 @@
             android:windowSoftInputMode="stateHidden" />
         <activity android:name=".activities.VActivity" />
         <activity
+            android:name=".activities.ExifLogActivity"
+            android:excludeFromRecents="true"
+            android:theme="@style/TransparentDialogTheme" />
+        <activity
             android:name=".activities.UActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
             android:theme="@style/SplashTheme" />
