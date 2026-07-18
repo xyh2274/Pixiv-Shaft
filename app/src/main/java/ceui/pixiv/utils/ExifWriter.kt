@@ -159,18 +159,24 @@ object ExifWriter {
     // ════════════════════════════════════════════════════════════════
 
     /**
-     * 收集关键词，优先使用 pixiv 官方中文翻译（translated_name）。
-     * 无翻译时回退到原始标签名（name）。
+     * 收集关键词。使用「原文 | 翻译」格式，无翻译时仅写原文。
+     * 标签内部可能已含括号（如「尼禄（鬼泣）」），故用竖线分隔更安全。
+     * 仅包含 pixiv 标签，作者名和 pixiv ID 通过 EXIF 标准字段单独写入。
      */
     private fun collectKeywords(illust: IllustsBean): List<String> {
         val keywords = mutableListOf<String>()
         illust.tags?.forEach { tag ->
             if (tag == null) return@forEach
-            val label = tag.translated_name?.takeIf { it.isNotBlank() } ?: tag.name ?: ""
-            if (label.isNotBlank()) keywords.add(label)
+            val name = tag.name?.takeIf { it.isNotBlank() }
+            val trans = tag.translated_name?.takeIf { it.isNotBlank() }
+            val label = when {
+                name != null && trans != null && name != trans -> "$name | $trans"
+                name != null -> name
+                trans != null -> trans
+                else -> null
+            }
+            if (label != null) keywords.add(label)
         }
-        illust.user?.name?.let { if (it.isNotBlank()) keywords.add(it) }
-        keywords.add("pixiv:${illust.id}")
         return keywords
     }
 
