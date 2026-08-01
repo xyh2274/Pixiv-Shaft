@@ -12,6 +12,7 @@ import ceui.lisa.databinding.CellHistoryIllustV3Binding
 import ceui.lisa.databinding.CellHistoryNovelV3Binding
 import ceui.lisa.models.IllustsBean
 import ceui.lisa.models.NovelBean
+import ceui.lisa.models.UserBean
 import ceui.lisa.utils.GlideUtil
 import ceui.lisa.utils.Params
 import ceui.loxia.Client
@@ -23,12 +24,16 @@ import ceui.pixiv.feeds.FeedRenderer
 import ceui.pixiv.feeds.FeedSource
 import ceui.pixiv.feeds.feedRenderer
 import ceui.pixiv.session.SessionManager
+import ceui.pixiv.ui.common.tryOpenNovelReaderDirect
+import ceui.pixiv.utils.clearGlideOnRecycle
 import com.bumptech.glide.Glide
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
-import java.text.SimpleDateFormat
 import java.util.Locale
+
+/** 历史卡封面高度下限 = 宽的 0.5 倍(对齐改造前 `coerceAtLeast(itemWidth / 2)` 的语义)。 */
+private const val MIN_HISTORY_HEIGHT_RATIO = 0.5f
 
 // ── FeedItem 模型（原 HistoryIllustHolder / HistoryNovelHolder 的数据部分）─────────────
 // isSelectionMode / isSelected 由 FragmentHistoryList.syncSelection 通过 updateItems 回灌。
@@ -40,6 +45,26 @@ data class HistoryIllustFeedItem(
     val isSelected: Boolean = false,
 ) : FeedItem {
     override val feedKey: Any get() = entity.illustID
+
+    // entity(Java) / IllustsBean 都没有 equals，data class 默认实现退化成引用比较——刷新产出的
+    // 同内容新实例会被 DiffUtil 判「变了」而全表重绑（Glide 请求全部重发）。渲染消费的快照内容
+    // 由 illustID + time 指纹（重看同一作品会刷新 time，快照 JSON 随之更新），再加两个选择态。
+    // 手写按这四样比，对齐 IllustFeedItem 手写 equals 的先例。
+    override fun equals(other: Any?): Boolean {
+        return other is HistoryIllustFeedItem &&
+                other.entity.illustID == entity.illustID &&
+                other.entity.time == entity.time &&
+                other.isSelectionMode == isSelectionMode &&
+                other.isSelected == isSelected
+    }
+
+    override fun hashCode(): Int {
+        var result = entity.illustID
+        result = 31 * result + entity.time.hashCode()
+        result = 31 * result + isSelectionMode.hashCode()
+        result = 31 * result + isSelected.hashCode()
+        return result
+    }
 }
 
 data class HistoryNovelFeedItem(
@@ -49,6 +74,23 @@ data class HistoryNovelFeedItem(
     val isSelected: Boolean = false,
 ) : FeedItem {
     override val feedKey: Any get() = entity.illustID
+
+    // 同 HistoryIllustFeedItem：手写内容相等性，防引用比较导致的全表重绑。
+    override fun equals(other: Any?): Boolean {
+        return other is HistoryNovelFeedItem &&
+                other.entity.illustID == entity.illustID &&
+                other.entity.time == entity.time &&
+                other.isSelectionMode == isSelectionMode &&
+                other.isSelected == isSelected
+    }
+
+    override fun hashCode(): Int {
+        var result = entity.illustID
+        result = 31 * result + entity.time.hashCode()
+        result = 31 * result + isSelectionMode.hashCode()
+        result = 31 * result + isSelected.hashCode()
+        return result
+    }
 }
 
 // ── FeedSource：远端 pixshaft(按 uid) 优先，失败/未登录/未同意回退本地 DAO。搜索走单页。──
@@ -70,7 +112,36 @@ class HistoryFeedSource(
         SessionManager.loggedInUid > 0L &&
             Shaft.sSettings.isCloudHistorySync && Shaft.sSettings.isCloudHistoryConsentShown
 
-    override suspend fun load(cursor: String?): FeedPage<String> = withContext(Dispatchers.IO) {
+    override suspend fun load(cursor: String?): FeedPage<String> {
+        val page = loadPage(cursor)
+        // ObjectPool.store 是普通 map + setValue(见 ObjectPool),后台线程写会与主线程 get/update
+        // 竞争撞 ConcurrentModificationException。load 由 FeedViewModel 的 viewModelScope(Main)调起,
+        // 这里回主线程再喂池,详情页 ObjectPool.get 才拿得到 illust。
+        //
+        // 只做 putIfAbsent,绝不覆盖:历史条目的 illustJson 是**浏览当时**冻结的快照,直接
+        // updateIllust 会拿旧的 is_bookmarked=false / is_followed=false 盖掉当前会话里更新的池值
+        // (mergeKeepingExisting 不把 false 当空值——用户刚在别处收藏了作品 X,打开含 X 的历史页,
+        // 红心就被旧快照打回灰心)。V3 详情页要的是「池里有这条」,不是「池里是旧快照」。
+        // user 单独判:作品 miss 但作者已在池里(在别处刚关注)时,不能让陈旧关注态顺手合进去。
+        if (historyType == 0) {
+            withContext(Dispatchers.Main.immediate) {
+                page.items.forEach { item ->
+                    val illust = (item as? HistoryIllustFeedItem)?.illust ?: return@forEach
+                    if (ObjectPool.getIllust(illust.id.toLong()).value == null) {
+                        ObjectPool.update(illust)
+                    }
+                    illust.user?.let { user ->
+                        if (ObjectPool.get<UserBean>(user.id.toLong()).value == null) {
+                            ObjectPool.updateUser(user)
+                        }
+                    }
+                }
+            }
+        }
+        return page
+    }
+
+    private suspend fun loadPage(cursor: String?): FeedPage<String> = withContext(Dispatchers.IO) {
         val query = searchVm.query.value?.trim().orEmpty().ifEmpty { null }
         if (query != null) {
             // 搜索：单页、无翻页（nextCursor = null）
@@ -107,10 +178,28 @@ class HistoryFeedSource(
                 forcedLocal = true
             }
         }
-        // 本地分页：cursor = 已加载 offset（字符串编码）
-        val offset = cursor?.toIntOrNull() ?: 0
+        // 本地分页。
+        //
+        // 手上的 cursor 可能是**远端游标**（远端翻页中途失败、刚回退到这里），它和本地 offset
+        // 是两套完全不同的语义，只是都被 FeedSource<String> 挤进了同一个 String。过去这里直接
+        // `cursor.toIntOrNull() ?: 0` 硬转，两条路都是错的：
+        // - 不透明 token（如 base64）转不出 → 退成 0 → 返回本地第 1 页。那页全是已加载过的重复
+        //   id，被 loadMore 的 dedupByIdentity 滤空 → 空页追载按 30/60/90… 往后跳，
+        //   MAX_EMPTY_PAGE_HOPS=5 只覆盖本地前 150 条；已加载超过 150 条时五跳全是重复 →
+        //   reachedEnd 永久置位，列表再也翻不动（只能下拉刷新救回来）。
+        // - 若服务端游标恰好是纯数字（秒级时间戳），toIntOrNull() 会**成功** → offset 十几亿 →
+        //   查回空页 → 当场判到底。更隐蔽。
+        // 所以本地游标显式带前缀：认得出的才是本地 offset，认不出的一律当「从头开始本地翻页」。
+        // 远端与本地都按浏览时间倒序，重开一次本地分页最多与已加载内容重叠，由 dedupByIdentity
+        // 兜住，不会像上面那样死锁在 reachedEnd。
+        val offset = cursor?.takeIf { it.startsWith(LOCAL_CURSOR_PREFIX) }
+            ?.removePrefix(LOCAL_CURSOR_PREFIX)?.toIntOrNull() ?: 0
         val entities = dao.getViewHistoryByType(historyType, PAGE_SIZE, offset)
-        val next = if (entities.size >= PAGE_SIZE) (offset + entities.size).toString() else null
+        val next = if (entities.size >= PAGE_SIZE) {
+            "$LOCAL_CURSOR_PREFIX${offset + entities.size}"
+        } else {
+            null
+        }
         FeedPage(entities.toFeedItems(), next)
     }
 
@@ -129,7 +218,6 @@ class HistoryFeedSource(
         if (historyType == 0) {
             val illust = Shaft.sGson.fromJson(entity.illustJson, IllustsBean::class.java)
                 ?: return@mapNotNull null
-            ObjectPool.updateIllust(illust)
             HistoryIllustFeedItem(entity, illust)
         } else {
             val novel = Shaft.sGson.fromJson(entity.illustJson, NovelBean::class.java)
@@ -141,6 +229,12 @@ class HistoryFeedSource(
     companion object {
         const val PAGE_SIZE = 30
         const val SEARCH_LIMIT = 100
+
+        /**
+         * 本地分页游标的前缀。远端游标是服务端的不透明字符串，两者共用 FeedSource<String> 的
+         * 同一个游标位——不显式区分就没法在拿到一个游标时判断它属于哪套语义。
+         */
+        const val LOCAL_CURSOR_PREFIX = "local:"
     }
 }
 
@@ -175,13 +269,30 @@ suspend fun deleteHistoryEntities(historyType: Int, entities: List<IllustHistory
 // 定义成 FragmentHistoryList 扩展：renderer 只在 onCreateRenderers() 里 new，随 view 生死，
 // 引用 fragment 的方法安全（不违反 FeedSource 的零捕获约定）。
 
-private fun historyTimeFormat(context: android.content.Context) =
-    SimpleDateFormat(context.getString(R.string.string_350), Locale.getDefault())
-
 fun FragmentHistoryList.historyIllustRenderer(): FeedRenderer<HistoryIllustFeedItem, CellHistoryIllustV3Binding> =
     feedRenderer(
         inflate = CellHistoryIllustV3Binding::inflate,
-        recycle = { Glide.with(it.binding.illustImage).clear(it.binding.illustImage) },
+        create = { cell ->
+            // 监听只挂一次,点击那一刻经 cell.item 取当下条目(框架约定:绑定零 lambda 分配)
+            val binding = cell.binding
+            binding.root.setOnClickListener {
+                val item = cell.itemOrNull ?: return@setOnClickListener
+                if (item.isSelectionMode) toggleHistorySelect(item.entity)
+                else openHistoryIllust(item.illust)
+            }
+            binding.root.setOnLongClickListener {
+                val item = cell.itemOrNull ?: return@setOnLongClickListener false
+                if (!item.isSelectionMode) confirmDeleteHistory(item.entity)
+                true
+            }
+            binding.deleteItem.setOnClickListener {
+                cell.itemOrNull?.let { item -> confirmDeleteHistory(item.entity) }
+            }
+            binding.author.setOnClickListener {
+                cell.itemOrNull?.illust?.user?.id?.let { uid -> openHistoryUser(uid) }
+            }
+        },
+        recycle = { it.binding.illustImage.clearGlideOnRecycle() },
     ) { cell ->
         val binding = cell.binding
         val item = cell.item
@@ -189,20 +300,37 @@ fun FragmentHistoryList.historyIllustRenderer(): FeedRenderer<HistoryIllustFeedI
         val entity = item.entity
         val context = binding.root.context
 
-        val screenWidth = context.resources.displayMetrics.widthPixels
-        val itemWidth = (screenWidth - context.resources.getDimensionPixelSize(R.dimen.four_dp) * 6) / 2
-        val imageHeight = if (illust.width > 0) {
-            (itemWidth.toFloat() * illust.height / illust.width).toInt().coerceAtLeast(itemWidth / 2)
-        } else itemWidth
-        binding.illustImage.layoutParams = binding.illustImage.layoutParams.apply {
-            width = itemWidth
-            height = imageHeight
+        // 只按元数据驱动宽高比,宽度交给瀑布流列自身(DynamicHeightImageView 在 onMeasure 用真实
+        // 列宽算高,对齐 recy_illust_stagger)。
+        //
+        // 这里曾经是 `itemWidth = (screenWidth - 4dp*6) / 2` 再把像素宽高钉死在 layoutParams 上。
+        // 那个 /2 是 legacy 写死两列时代的残留:LayoutManager 改成跟随「每行几列」设置之后,3/4 列
+        // 时 ImageView 仍按屏宽/2 量,塞进屏宽/3 的卡里被横向裁掉,而高度又按错的宽度算出来,
+        // 卡整体高 1.5~2 倍。默认值是 2 列,所以只在非默认档露馅。
+        // 顺带治了绝对像素的老毛病:复用的卡片横竖屏切换后会揣着旧方向的尺寸。
+        val ratio = if (illust.width > 0 && illust.height > 0) {
+            (illust.height.toFloat() / illust.width).coerceAtLeast(MIN_HISTORY_HEIGHT_RATIO)
+        } else {
+            1f
         }
+        binding.illustImage.setHeightRatio(ratio)
+        // 请求尺寸必须显式 override,不能靠 Glide 自己量。
+        //
+        // 旧代码把像素宽高钉在 layoutParams 上,恰好命中 Glide SizeDeterminer 的第一个分支
+        //（`paramSize > 0` 直接采用）—— 它是无意中在替 override 干活。改成 wrap_content 之后
+        // paramSize 是 -2,会掉到 `view.getHeight()`,而 setHeightRatio 只 requestLayout()、
+        // 不同步改 getHeight(),bind 又发生在 measure 之前 → 复用的 holder 上读到的是**上一条目
+        // 的高**。scaleType=centerCrop 让 into(ImageView) 按「请求尺寸的宽高比」解码裁图,随后
+        // view 按新 ratio 重新量高、再 centerCrop 一次 → 二次裁切放大,图糊且只剩一小块
+        //（Glide 不会因为 relayout 重发请求）。同 recy_illust_stagger 那段注释治的病。
+        val columnWidth = (context.resources.displayMetrics.widthPixels /
+                Shaft.sSettings.lineCount).coerceAtLeast(1)
         Glide.with(context).load(GlideUtil.getMediumImg(illust))
+            .override(columnWidth, (columnWidth * ratio).toInt().coerceAtLeast(1))
             .placeholder(R.color.v3_surface_2).into(binding.illustImage)
         binding.title.text = illust.title
         binding.author.text = illust.user?.name.orEmpty()
-        binding.time.text = historyTimeFormat(context).format(entity.time)
+        binding.time.text = historyTimeFormat.format(entity.time)
 
         when {
             illust.isGif -> { binding.pSize.isVisible = true; binding.pSize.text = "GIF" }
@@ -215,26 +343,39 @@ fun FragmentHistoryList.historyIllustRenderer(): FeedRenderer<HistoryIllustFeedI
 
         HistorySelectBadge.bind(binding.selectCheck, item.isSelectionMode, item.isSelected)
         binding.deleteItem.isVisible = !item.isSelectionMode
-
-        binding.root.setOnClickListener {
-            if (item.isSelectionMode) { toggleHistorySelect(entity); return@setOnClickListener }
-            openHistoryIllust(illust)
-        }
-        binding.root.setOnLongClickListener {
-            if (item.isSelectionMode) return@setOnLongClickListener true
-            confirmDeleteHistory(entity)
-            true
-        }
-        binding.deleteItem.setOnClickListener { confirmDeleteHistory(entity) }
-        binding.author.setOnClickListener {
-            illust.user?.id?.let { uid -> openHistoryUser(uid) }
-        }
     }
 
 fun FragmentHistoryList.historyNovelRenderer(): FeedRenderer<HistoryNovelFeedItem, CellHistoryNovelV3Binding> =
     feedRenderer(
         inflate = CellHistoryNovelV3Binding::inflate,
-        recycle = { Glide.with(it.binding.illustImage).clear(it.binding.illustImage) },
+        create = { cell ->
+            // 同 historyIllustRenderer:监听只挂一次,点击时经 cell.item 取当下条目
+            val binding = cell.binding
+            binding.root.setOnClickListener { v ->
+                val item = cell.itemOrNull ?: return@setOnClickListener
+                if (item.isSelectionMode) {
+                    toggleHistorySelect(item.entity)
+                } else if (!v.context.tryOpenNovelReaderDirect(item.novel.id.toLong())) {
+                    v.context.startActivity(Intent(v.context, TemplateActivity::class.java).apply {
+                        putExtra(Params.CONTENT, item.novel)
+                        putExtra(TemplateActivity.EXTRA_FRAGMENT, "小说详情")
+                        putExtra("hideStatusBar", true)
+                    })
+                }
+            }
+            binding.root.setOnLongClickListener {
+                val item = cell.itemOrNull ?: return@setOnLongClickListener false
+                if (!item.isSelectionMode) confirmDeleteHistory(item.entity)
+                true
+            }
+            binding.deleteItem.setOnClickListener {
+                cell.itemOrNull?.let { item -> confirmDeleteHistory(item.entity) }
+            }
+            binding.author.setOnClickListener {
+                cell.itemOrNull?.novel?.user?.id?.let { uid -> openHistoryUser(uid) }
+            }
+        },
+        recycle = { it.binding.illustImage.clearGlideOnRecycle() },
     ) { cell ->
         val binding = cell.binding
         val item = cell.item
@@ -246,27 +387,9 @@ fun FragmentHistoryList.historyNovelRenderer(): FeedRenderer<HistoryNovelFeedIte
             .placeholder(R.color.v3_surface_2).into(binding.illustImage)
         binding.title.text = novel.title
         binding.author.text = novel.user?.name.orEmpty()
-        binding.time.text = historyTimeFormat(context).format(entity.time)
+        binding.time.text = historyTimeFormat.format(entity.time)
         binding.badgeAi.isVisible = novel.isCreatedByAI()
 
         HistorySelectBadge.bind(binding.selectCheck, item.isSelectionMode, item.isSelected)
         binding.deleteItem.isVisible = !item.isSelectionMode
-
-        binding.root.setOnClickListener {
-            if (item.isSelectionMode) { toggleHistorySelect(entity); return@setOnClickListener }
-            context.startActivity(Intent(context, TemplateActivity::class.java).apply {
-                putExtra(Params.CONTENT, novel)
-                putExtra(TemplateActivity.EXTRA_FRAGMENT, "小说详情")
-                putExtra("hideStatusBar", true)
-            })
-        }
-        binding.root.setOnLongClickListener {
-            if (item.isSelectionMode) return@setOnLongClickListener true
-            confirmDeleteHistory(entity)
-            true
-        }
-        binding.deleteItem.setOnClickListener { confirmDeleteHistory(entity) }
-        binding.author.setOnClickListener {
-            novel.user?.id?.let { uid -> openHistoryUser(uid) }
-        }
     }

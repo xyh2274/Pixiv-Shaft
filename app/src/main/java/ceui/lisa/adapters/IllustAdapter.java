@@ -1,6 +1,7 @@
 package ceui.lisa.adapters;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,10 +19,14 @@ import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.Observer;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import com.bumptech.glide.Glide;
 import com.bumptech.glide.RequestManager;
@@ -49,6 +54,7 @@ import ceui.lisa.utils.Common;
 import ceui.lisa.utils.GlideUrlChild;
 import ceui.lisa.utils.Params;
 import ceui.lisa.utils.PixivOperate;
+import ceui.pixiv.download.RecordedPageProbe;
 import ceui.pixiv.utils.SketchPreloader;
 import ceui.pixiv.imageloader.ImageLoadState;
 import ceui.pixiv.imageloader.ImageLoadTask;
@@ -56,6 +62,16 @@ import ceui.pixiv.imageloader.ImageLoaderV3;
 import ceui.pixiv.ui.task.TaskStatus;
 
 public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDetailBinding>> {
+
+    /**
+     * feed 里可能同时创建很多 adapter；每个实例各起一条 Thread 会在线程栈和调度上产生
+     * 尖峰。两个低优先级 worker 足够覆盖 Room + SAF 的阻塞读取，也不会挤占图片解码。
+     */
+    private static final ExecutorService LOCAL_SCAN_EXECUTOR = Executors.newFixedThreadPool(2, runnable -> {
+        Thread thread = new Thread(runnable, "illust-local-scan");
+        thread.setPriority(Thread.MIN_PRIORITY);
+        return thread;
+    });
 
     /** Reports per-page LoadTask status changes to the host (used by V3's retry-all banner). */
     public interface PageStatusListener {
@@ -65,10 +81,19 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
     private final int maxHeight;
     private final FragmentActivity mActivity;
     private final Fragment mFragment;
+    /**
+     * 构造时 Fragment 一定已 attach，在这里拿到并复用其 RequestManager。View 销毁后的晚到
+     * recycle 只允许 clear 旧请求，不能再调用 Glide.with(fragment) 重新检索——Fragment 已
+     * detach 时后者会直接抛 IllegalArgumentException。
+     */
+    private final RequestManager fragmentRequestManager;
     private static final boolean longPressDownload = Shaft.sSettings.isIllustLongPressDownload();
 
     @Nullable
     private PageStatusListener pageStatusListener;
+    @Nullable
+    private Runnable localPagesChangedListener;
+    private volatile boolean released = false;
 
     /**
      * 页码 -> 已下载文件 Uri。后台扫一次 illust_download_table，命中的页在绑定时
@@ -79,6 +104,27 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
     private volatile boolean localScanRunning = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+    /**
+     * 页码 -> 该页展示 ratio(= 高/宽)。{@link ceui.lisa.view.DynamicHeightImageView} 在
+     * {@code onMeasure} 里用真实测量宽 × ratio 算高,故 ratio 一确定,该页首帧就量在终值上,
+     * 不再有「兜底高→自然高」的跳。ratio 三种来源,越早越好:
+     * <ul>
+     *   <li>P1:{@link IllustsBean#getWidth()}/{@code getHeight()},绑定即知;</li>
+     *   <li>多 P 第 2 张起:{@link #seedPageDimensions} 用网页 ajax 的每页真尺寸提前预置;</li>
+     *   <li>兜底(无 cookie / 精简 bean 无尺寸):图片解码后由 {@link #rememberDecodedRatio}
+     *       用位图宽高定下。</li>
+     * </ul>
+     * 缓存进此表 → 滑走再回、回收重绑时首帧直接套用,消除抖动;{@link #release()} 时清空。
+     */
+    private final Map<Integer, Float> pageRatio = new ConcurrentHashMap<>();
+
+    /**
+     * 已用原图真尺寸校准过展示盒的页码。原图落盘后尺寸不变,故每页只需在 {@link #renderOverlay} 里
+     * 「只读宽高」一次;{@code stateObserver} 的 sticky LiveData 会在每次 rebind 重投 Success → renderOverlay
+     * 反复触发,若不去重就是每次回绑都在主线程重读一遍文件头。{@link #release()} 时清空。
+     */
+    private final Set<Integer> overlaySizedPages = ConcurrentHashMap.newKeySet();
+
     public IllustAdapter(FragmentActivity activity, Fragment fragment, IllustsBean illustsBean, int maxHeight, boolean isForceOriginal) {
         Common.showLog("IllustAdapter maxHeight " + maxHeight);
         mActivity = activity;
@@ -88,11 +134,30 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
         imageSize = mContext.getResources().getDisplayMetrics().widthPixels;
         this.isForceOriginal = isForceOriginal;
         this.mFragment = fragment;
+        this.fragmentRequestManager = Glide.with(fragment);
         scanLocalDownloads();
     }
 
     public void setPageStatusListener(@Nullable PageStatusListener listener) {
         this.pageStatusListener = listener;
+    }
+
+    /**
+     * delegate 模式（ArtworkV3 feeds）下本 adapter 没直接挂 RecyclerView，自己的
+     * notifyDataSetChanged 不会让外层 FeedAdapter 重绑；由宿主通过此回调提交一次条目更新。
+     */
+    public void setLocalPagesChangedListener(@Nullable Runnable listener) {
+        this.localPagesChangedListener = listener;
+    }
+
+    /** View 生命周期结束时断开回调，避免后台下载记录扫描把旧 Fragment/View 留到扫描完成。 */
+    public void release() {
+        released = true;
+        pageStatusListener = null;
+        localPagesChangedListener = null;
+        pageRatio.clear();
+        overlaySizedPages.clear();
+        mainHandler.removeCallbacksAndMessages(null);
     }
 
     /**
@@ -103,31 +168,66 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
      */
     public void scanLocalDownloads() {
         final IllustsBean illust = allIllust;
-        if (illust == null || localScanRunning || illust.isGif()) {
+        if (released || illust == null || localScanRunning || illust.isGif()) {
             return;
         }
         final int pageCount = Math.max(illust.getPage_count(), 1);
         final long illustId = illust.getId();
         localScanRunning = true;
-        new Thread(() -> {
-            final Map<Integer, Uri> found = new HashMap<>();
+        LOCAL_SCAN_EXECUTOR.execute(() -> {
+            if (released) return;
+            // 展开时会再扫一次，以发现“构造后新下载”的页。已经验过可读的页直接复用，
+            // 避免多 P 作品重复 openFileDescriptor。
+            final Map<Integer, Uri> found = new HashMap<>(localPageUris);
             try {
                 DownloadDao dao = AppDatabase.getAppDatabase(Shaft.getContext()).downloadDao();
+
+                // 先按 (illustId, page) 查（v41 复合索引）。这条路跟文件叫什么名字无关，
+                // 所以用户换过命名模板、或记录是 DownloadImporter 从旧版命名的文件扫进来
+                // 的（issue #953），照样命中。
+                for (ceui.lisa.database.DownloadedPage e : dao.getDownloadedPages(illustId)) {
+                    if (released) return;
+                    if (e == null || e.filePath == null || e.filePath.isEmpty()) continue;
+                    int page = e.page;
+                    if (page < 0 || page >= pageCount || found.containsKey(page)) continue;
+                    Uri usable = RecordedPageProbe.usableUri(mContext, e.filePath);
+                    if (usable != null) {
+                        // 查询按下载时间倒序；同一页有重复记录时保留第一条仍可打开的，
+                        // 不让较新的孤儿行遮住仍完好的旧文件。
+                        found.put(page, usable);
+                    }
+                }
+
+                // 再用旧的 fileName 主键路补漏：v41 之前的存量行 page 还是 -1
+                // （DownloadPageBackfill 没跑完 / 文件名解析不出页码）。只补上面没查到的页。
+                final List<String> fileNames = new ArrayList<>(pageCount);
+                final Map<String, Integer> pageByFileName = new HashMap<>(pageCount);
                 for (int i = 0; i < pageCount; i++) {
-                    // 页码 → 下载文件名(与写库时同源)→ 主键精确查。命中就记下本地 Uri。
-                    DownloadEntity e = dao.getDownloadByFileName(FileCreator.customFileName(illust, i));
-                    if (e != null && e.getFilePath() != null && !e.getFilePath().isEmpty()) {
-                        try {
-                            found.put(i, Uri.parse(e.getFilePath()));
-                        } catch (Exception ignore) {
-                            // 坏 URI 跳过，该页照常走网络
+                    if (released) return;
+                    if (found.containsKey(i)) continue;
+                    String fileName = FileCreator.customFileName(illust, i);
+                    fileNames.add(fileName);
+                    pageByFileName.put(fileName, i);
+                }
+                if (!fileNames.isEmpty()) {
+                    // 单次 IN 查询取代 N 次 Room 调用。Pixiv 多 P 上限远低于 SQLite 变量上限。
+                    for (DownloadEntity e : dao.getDownloadsByFileNames(fileNames)) {
+                        if (released) return;
+                        if (e != null && e.getFilePath() != null && !e.getFilePath().isEmpty()) {
+                            Integer page = pageByFileName.get(e.getFileName());
+                            Uri usable = RecordedPageProbe.usableUri(mContext, e.getFilePath());
+                            if (page != null && usable != null) {
+                                found.put(page, usable);
+                            }
                         }
                     }
                 }
             } catch (Throwable t) {
                 Timber.w(t, "[IllustAdapter] scanLocalDownloads failed, id=%d", illustId);
             }
+            if (released) return;
             mainHandler.post(() -> {
+                if (released) return;
                 localScanRunning = false;
                 boolean changed = false;
                 for (Map.Entry<Integer, Uri> en : found.entrySet()) {
@@ -137,9 +237,11 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
                 }
                 if (changed) {
                     notifyDataSetChanged();
+                    Runnable listener = localPagesChangedListener;
+                    if (listener != null) listener.run();
                 }
             });
-        }).start();
+        });
     }
 
     @NonNull
@@ -158,8 +260,8 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
         detachTaskObservers(holder);
         // Cancel any in-flight Glide load targeting these ImageViews so a late-arriving
         // bitmap from the previous bind can't leak into the recycled holder.
-        Glide.with(mFragment).clear(holder.baseBind.illust);
-        Glide.with(mFragment).clear(holder.baseBind.illustHd);
+        fragmentRequestManager.clear(holder.baseBind.illust);
+        fragmentRequestManager.clear(holder.baseBind.illustHd);
         holder.baseBind.illustHd.setImageDrawable(null);
         holder.baseBind.illustHd.setVisibility(View.GONE);
         holder.baseBind.illust.setTag(R.id.tag_image_url, null);
@@ -194,61 +296,93 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
             });
         }
 
-        if (position == 0) {
-            // 第一张图：宽 = 屏宽，FIT_CENTER 不裁切。
-            // 单 P：高 = max(自然高, maxHeight)，扁图保留 maxHeight 占位。
-            // 多 P（≥2P）：高 = 自然高，不施加 maxHeight 约束，消除上下黑边。
-            int iw = allIllust.getWidth();
-            int ih = allIllust.getHeight();
-            boolean hasValidDims = iw > 0 && ih > 0;
+        // 统一 FIT_CENTER:有了每页真 ratio,展示盒与图同比,不letterbox也不裁切(旧代码后续页用
+        // CENTER_CROP 只是为掩盖「高度靠解码后才定」的临时错比,现在不需要)。
+        holder.baseBind.illust.setScaleType(ImageView.ScaleType.FIT_CENTER);
 
-            ImageView.ScaleType scaleType;
-            int targetHeight;
-            boolean changeSize;
-            String branchTag;
-            if (!hasValidDims) {
-                scaleType = ImageView.ScaleType.FIT_CENTER;
-                targetHeight = maxHeight > 0 ? maxHeight : holder.baseBind.illust.getLayoutParams().height;
-                changeSize = true;
-                branchTag = "fallback(noValidDims)";
-            } else {
-                int naturalHeight = Math.round((float) imageSize * ih / iw);
-                scaleType = ImageView.ScaleType.FIT_CENTER;
-                if (allIllust.getPage_count() >= 2) {
-                    // 多P：第一P 直接用自然高度，不施加 maxHeight 约束，消除上下黑边
-                    targetHeight = naturalHeight;
-                } else {
-                    targetHeight = maxHeight > 0 ? Math.max(naturalHeight, maxHeight) : naturalHeight;
-                }
-                changeSize = false;
-                boolean tall = maxHeight <= 0 || naturalHeight >= maxHeight;
-                branchTag = (allIllust.getPage_count() == 1 ? "single_" : "multiP_")
-                        + (tall ? "tall_natural" : "flat_padToMax");
-            }
-
-            int pageCount = allIllust.getPage_count();
-            Timber.tag("V3MultiP").d(
-                "[IllustAdapter.bind pos=0] illustId=%d, page_count=%d, iw=%d, ih=%d, " +
-                    "imageSize(=screenW)=%d, maxHeight=%d, branch=%s, targetHeight=%d, " +
-                    "scaleType=%s, changeSize=%b, adapterClass=%s, getItemCount=%d",
-                allIllust.getId(), pageCount, iw, ih, imageSize, maxHeight, branchTag,
-                targetHeight, scaleType, changeSize, this.getClass().getSimpleName(), getItemCount()
-            );
-
-            holder.baseBind.illust.setScaleType(scaleType);
-            ViewGroup.LayoutParams params = holder.baseBind.illust.getLayoutParams();
-            params.width = imageSize;
-            params.height = targetHeight;
-            holder.baseBind.illust.setLayoutParams(params);
-            loadIllust(holder, position, changeSize);
+        boolean changeSize; // = ratio 未知,需等图解码后由 rememberDecodedRatio 定 ratio
+        if (position == 0 && allIllust.getWidth() > 0 && allIllust.getHeight() > 0) {
+            // 第一张:宽高来自 IllustsBean。单 P 扁图垫 maxHeight 居中、其余按真 ratio(见 applyPixelSize)。
+            applyPixelSize(holder, position, allIllust.getWidth(), allIllust.getHeight());
+            changeSize = false;
         } else {
-            Timber.tag("V3MultiP").d(
-                "[IllustAdapter.bind pos=%d] non-first page, illustId=%d",
-                position, allIllust.getId()
-            );
-            holder.baseBind.illust.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            loadIllust(holder, position, true);
+            // 多 P 第 2 张起:ratio 已知(网页 ajax 预置 / 上次解码缓存)→ 首帧就量在终值;未知 → 占位高,
+            // 等图解码后 rememberDecodedRatio 定 ratio。DynamicHeightImageView 用真实宽算高,回收重绑不抖。
+            changeSize = applyRatioOrPlaceholder(holder, position);
         }
+
+        Timber.tag("V3MultiP").d(
+            "[IllustAdapter.bind pos=%d] illustId=%d, page_count=%d, ratio=%s, changeSize=%b, adapterClass=%s",
+            position, allIllust.getId(), allIllust.getPage_count(), pageRatio.get(position),
+            changeSize, this.getClass().getSimpleName()
+        );
+        loadIllust(holder, position, changeSize);
+    }
+
+    /**
+     * ratio 已知就套用(首帧即终值),未知就退回占位高({@code maxHeight} 或布局默认)并返回
+     * {@code changeSize=true} —— 让 {@link #loadIllust} 走「解码后定 ratio」的兜底路径。
+     * @return changeSize:true 表示 ratio 未知、需解码后定。
+     */
+    private boolean applyRatioOrPlaceholder(ViewHolder<RecyIllustDetailBinding> holder, int position) {
+        Float ratio = pageRatio.get(position);
+        if (ratio != null && ratio > 0f) {
+            holder.baseBind.illust.setHeightRatio(ratio);
+            return false;
+        }
+        int placeholder = maxHeight > 0 ? maxHeight : holder.baseBind.illust.getLayoutParams().height;
+        setFixedHeight(holder, placeholder);
+        return true;
+    }
+
+    /** 关掉 ratio 自measure、改用固定像素高(扁图垫底 / 尺寸未知的占位)。FIT_CENTER 居中不裁。 */
+    private void setFixedHeight(ViewHolder<RecyIllustDetailBinding> holder, int height) {
+        holder.baseBind.illust.setHeightRatio(0f);
+        ViewGroup.LayoutParams params = holder.baseBind.illust.getLayoutParams();
+        if (params != null && height > 0 && params.height != height) {
+            params.height = height;
+            holder.baseBind.illust.setLayoutParams(params);
+        }
+    }
+
+    /**
+     * 按该页真实像素宽高定展示盒,套到底层 {@code illust} 与顶层 {@code illust_hd}(布局四边对齐 illust、
+     * 同盒同比):pos0 单 P 扁图(自然高 < maxHeight)垫 maxHeight 居中,其余按真 ratio(高/宽)并存
+     * {@link #pageRatio} 供回收重绑首帧直接用。两处调用同一口径:绑定时用 {@link IllustsBean} 的宽高;
+     * {@link #renderOverlay} 贴原图前用「只读宽高」解码出的原图真尺寸再校准一次。
+     */
+    private void applyPixelSize(ViewHolder<RecyIllustDetailBinding> holder, int position, int w, int h) {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        float ratio = (float) h / w;
+        int naturalHeight = Math.round((float) imageSize * ratio);
+        if (position == 0 && allIllust.getPage_count() == 1 && maxHeight > 0 && naturalHeight < maxHeight) {
+            setFixedHeight(holder, maxHeight);
+            holder.baseBind.illustHd.setHeightRatio(0f);
+        } else {
+            holder.baseBind.illust.setHeightRatio(ratio);
+            holder.baseBind.illustHd.setHeightRatio(ratio);
+            pageRatio.put(position, ratio);
+        }
+    }
+
+    /**
+     * 只读文件头拿宽高、不分配像素({@link BitmapFactory.Options#inJustDecodeBounds}=true,几乎零开销)。
+     * 返回 {@code {width, height}};读不出(文件缺失 / 非图 / 已损坏)返回 null。
+     */
+    @Nullable
+    private static int[] readImageBounds(@Nullable File file) {
+        if (file == null || !file.exists()) {
+            return null;
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        if (options.outWidth <= 0 || options.outHeight <= 0) {
+            return null;
+        }
+        return new int[]{options.outWidth, options.outHeight};
     }
 
     /**
@@ -262,7 +396,9 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
         detachTaskObservers(holder);
 
         // 复用前重置「顶层原图」overlay，避免上一条的原图盖在这次的图上。底层 large 由各渲染路径自行覆盖。
-        Glide.with(mFragment).clear(holder.baseBind.illustHd);
+        // 走构造期就兑现好的 fragmentRequestManager，别在这里 Glide.with(mFragment)：那条重载会
+        // requireNonNull(fragment.getContext())，绑卡若赶在 fragment 已 detach 时打进来就是 NPE。
+        fragmentRequestManager.clear(holder.baseBind.illustHd);
         holder.baseBind.illustHd.setImageDrawable(null);
         holder.baseBind.illustHd.setVisibility(View.GONE);
 
@@ -287,18 +423,26 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
         holder.baseBind.reload.setVisibility(View.GONE);
         holder.baseBind.reload.setOnClickListener(v -> loadIllust(holder, position, changeSize));
 
-        // 总是先用 large 秒显 —— 命中外面瀑布流 A 已加载的 Glide 内存/磁盘缓存(同 url 同 key,立即出图)。
-        // 「仅 large」模式下它就是最终图;「原图」模式下它是即时占位,原图下好再覆盖上去。
         holder.baseBind.progressLayout.donutProgress.setVisibility(View.VISIBLE);
         holder.baseBind.progressLayout.donutProgress.setProgress(0);
-        renderBase(holder, position, changeSize, new GlideUrlChild(largeUrl), targetUrl, /*isFinal=*/!loadOriginal);
 
         if (!loadOriginal) {
-            // 设置没开加载原图 → 停在 large:不建 imageloader 任务、不下原图。
+            // 仅 large 模式:large 就是最终图,每页都要真正下下来展示。
+            renderBase(holder, position, changeSize, new GlideUrlChild(largeUrl), targetUrl, /*isFinal=*/true);
             return;
         }
 
-        // 设置开了 → 在 large 占位之上再加载原图(imageloader 共享任务,与大图页 C 复用同一次下载/进度/结果)。
+        // 原图模式:large 只是占位,且【只有首图 pos 0】的 large 被外面瀑布流预热进缓存、能真正秒显。
+        // 展开的多 P 页(pos>0)的 large 从没在列表出现过、不在缓存,拿它当占位既不能秒显、下好又被原图
+        // 立刻盖掉 → 白下一轮 large,纯浪费流量与时延。所以多 P 一律【不发 large 请求】,直接等原图。
+        // 连 pos 0 也在 renderBase 里走 onlyRetrieveFromCache:真命中才秒显,极少见的没命中(如 deeplink
+        // 直进详情、large 未预热)也直接等原图、不白下 large。
+        if (position == 0) {
+            renderBase(holder, position, changeSize, new GlideUrlChild(largeUrl), targetUrl, /*isFinal=*/false);
+        }
+
+        // 设置开了 → 加载原图(imageloader 共享任务,与大图页 C 复用同一次下载/进度/结果):pos 0 盖在
+        // large 占位之上,多 P 则直接盖在灰底占位上。原图下好淡入 illust_hd,底层从不被清 → 零闪烁。
         String shortUrl = targetUrl.substring(targetUrl.lastIndexOf('/') + 1);
         ImageLoadTask task = ImageLoaderV3.obtain(targetUrl);
         // 已失败的任务在(重新)绑定时强制重来一次(对齐旧 TaskPool「rebind 即重下」+ 让重试横幅生效)。
@@ -345,19 +489,30 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
                             Object model, String guardUrl, boolean isFinal) {
         String shortUrl = guardUrl.substring(guardUrl.lastIndexOf('/') + 1);
         RequestManager requestManager = mFragment != null ? Glide.with(mFragment) : Glide.with(mContext);
+        // 底层 large 不做 crossFade:它是「秒显占位」,命中内存/磁盘缓存时本应瞬间出图。带 crossFade
+        // 时,滑到底再滑回顶、这页被回收清图后重绑,large 会从灰底 loading_placeholder 淡入 → 一闪。
+        // 去掉过渡让缓存命中直接贴图,零闪;真·原图仍由 renderOverlay 的 crossFade 淡入盖上,观感不减。
         requestManager
                 .asBitmap()
                 .load(model)
                 .transform(new LargeBitmapScaleTransformer())
-                .transition(BitmapTransitionOptions.withCrossFade())
+                // isFinal=false 时 large 只是原图占位(调用点已保证仅 pos 0 才走到这里,多 P 根本不发 large)
+                // → onlyRetrieveFromCache:只在 large 已被外面瀑布流预热进内存/磁盘缓存时秒显,没命中就立即
+                // 失败、不为占位单独走网络下 large(兜住「pos 0 但 large 未预热」的极少数入口)。
+                // isFinal=true(仅 large 模式,large 就是最终图)→ 允许走网络,必须真正下下来展示。
+                .onlyRetrieveFromCache(!isFinal)
+                .dontAnimate()
                 .listener(new RequestListener<Bitmap>() {
                     @Override
                     public boolean onLoadFailed(@Nullable GlideException e, Object m, Target<Bitmap> target, boolean isFirstResource) {
                         if (!guardUrl.equals(holder.baseBind.illust.getTag(R.id.tag_image_url))) return false;
-                        Timber.w(e, "[IllustAdapter] base(large) FAIL pos=%d, isFinal=%b, url=%s", position, isFinal, shortUrl);
                         if (isFinal) {
+                            Timber.w(e, "[IllustAdapter] base(large) FAIL pos=%d, url=%s", position, shortUrl);
                             holder.baseBind.reload.setVisibility(View.VISIBLE);
                             holder.baseBind.progressLayout.donutProgress.setVisibility(View.GONE);
+                        } else {
+                            // 占位 large 缓存未命中是预期路径(原图正在下、下好即盖上),不算错误、不亮重载、不动进度环。
+                            Timber.d("[IllustAdapter] base(large) cache-miss placeholder skipped pos=%d, url=%s", position, shortUrl);
                         }
                         return false;
                     }
@@ -370,10 +525,58 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
                         if (isFinal) {
                             holder.baseBind.progressLayout.donutProgress.setVisibility(View.GONE);
                         }
+                        rememberDecodedRatio(holder, position, changeSize, resource);
                         return false;
                     }
                 })
-                .into(new UniformScaleTransformation(holder.baseBind.illust, changeSize));
+                .into(new UniformScaleTransformation(holder.baseBind.illust, false));
+    }
+
+    /**
+     * 兜底路径:该页 ratio 事先未知(无网页 ajax 尺寸、精简 bean 无有效 meta 宽高)时,图片解码完成后
+     * 用位图宽高定下并缓存该页展示 ratio,并即时套到 {@link ceui.lisa.view.DynamicHeightImageView}。
+     * 缓存进 {@link #pageRatio} → 回收重绑首帧直接套用,不再「占位高→自然高」跳。仅 {@code changeSize}
+     * (ratio 未知)页生效;ratio 已知的页高度绑定时就摆正,不进此路径。
+     */
+    private void rememberDecodedRatio(ViewHolder<RecyIllustDetailBinding> holder, int position,
+                                      boolean changeSize, Bitmap resource) {
+        if (!changeSize || resource == null || resource.getWidth() <= 0 || resource.getHeight() <= 0) {
+            return;
+        }
+        float ratio = (float) resource.getHeight() / resource.getWidth();
+        if (ratio > 0f) {
+            pageRatio.put(position, ratio);
+            holder.baseBind.illust.setHeightRatio(ratio);
+        }
+    }
+
+    /**
+     * 用网页 ajax {@code /ajax/illust/{id}/pages} 拿到的「每 P 真实原图宽高」预置各页展示 ratio。
+     * <p>多 P 第 2 张起 ratio 本来要等图片解码完才由 {@link #rememberDecodedRatio} 定(先按占位高
+     * 布局、图一到再跳);这里提前把真尺寸换算成 ratio(高/宽)塞进 {@link #pageRatio}。折叠页展开 /
+     * 后续页首次绑定时,{@link ceui.lisa.view.DynamicHeightImageView} 用真实宽 × ratio 算高,首帧就量
+     * 在终值上,消除那一跳。ratio 与解码兜底同一套口径,不会二次跳。
+     * <p>{@code dims} 按页序:{@code dims.get(i) = {width, height}} 对应第 i 页。cookie 缺失 / 接口
+     * 失败时上层根本不会调用它 → 保持解码后定 ratio 的兜底行为。<b>静默写表、不 notify</b>:已在屏的页
+     * 保留各自的解码兜底(强行 rebind 会闪),尚未绑定的页(折叠 3P+ 展开、上滑新上屏)自然读表命中——
+     * 正是首帧跳最明显的场景。
+     */
+    public void seedPageDimensions(@Nullable List<int[]> dims) {
+        if (released || dims == null || dims.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < dims.size(); i++) {
+            int[] wh = dims.get(i);
+            if (wh == null || wh.length < 2) {
+                continue;
+            }
+            int w = wh[0];
+            int h = wh[1];
+            if (w <= 0 || h <= 0) {
+                continue;
+            }
+            pageRatio.put(i, (float) h / w);
+        }
     }
 
     /**
@@ -387,6 +590,16 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
             SketchPreloader.warm(mContext, file);
         }
         String shortUrl = guardUrl.substring(guardUrl.lastIndexOf('/') + 1);
+        // 真正贴图前:首次为该页拿原图真尺寸(bounds-only 解码,不分配像素、只读文件头,几乎零开销),
+        // 先把展示盒 ratio 同步到原图真比(比 metadata / 网页 ajax 更准;setHeightRatio 内部判等,未变不 relayout),
+        // 再淡入原图 → 顶层 illust_hd 与底层 illust 同盒同比,crossfade 盖上时零 letterbox、零跳。
+        // 原图落盘后尺寸不变 → 每页只读一次,避免 sticky LiveData 每次 rebind 都在主线程重读文件头。
+        if (overlaySizedPages.add(position)) {
+            int[] bounds = readImageBounds(file);
+            if (bounds != null) {
+                applyPixelSize(holder, position, bounds[0], bounds[1]);
+            }
+        }
         // 关键:先置 INVISIBLE(不是 GONE)。GONE 视图不参与 measure/layout,尺寸为 0,Glide 的 ViewTarget
         // 拿不到尺寸会一直等、onResourceReady 永不触发;INVISIBLE 照常布局(拿得到 illust 的尺寸)、只是不绘制,
         // 底层 large 依旧透出来。就绪后再置 VISIBLE 淡入盖上。
@@ -444,11 +657,12 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
         holder.baseBind.reload.setOnClickListener(v -> loadIllust(holder, position, changeSize));
 
         RequestManager requestManager = mFragment != null ? Glide.with(mFragment) : Glide.with(mContext);
+        // 本地文件同样去掉 crossFade:回收重绑时直接贴图,不从灰底淡入(与 renderBase 一致,消除一闪)。
         requestManager
                 .asBitmap()
                 .load(localUri)
                 .transform(new LargeBitmapScaleTransformer())
-                .transition(BitmapTransitionOptions.withCrossFade())
+                .dontAnimate()
                 .listener(new RequestListener<Bitmap>() {
                     @Override
                     public boolean onLoadFailed(@Nullable GlideException e, Object model, Target<Bitmap> target, boolean isFirstResource) {
@@ -477,9 +691,10 @@ public class IllustAdapter extends AbstractIllustAdapter<ViewHolder<RecyIllustDe
                         if (!imageUrl.equals(holder.baseBind.illust.getTag(R.id.tag_image_url))) return false;
                         holder.baseBind.reload.setVisibility(View.GONE);
                         holder.baseBind.progressLayout.donutProgress.setVisibility(View.GONE);
+                        rememberDecodedRatio(holder, position, changeSize, resource);
                         return false;
                     }
                 })
-                .into(new UniformScaleTransformation(holder.baseBind.illust, changeSize));
+                .into(new UniformScaleTransformation(holder.baseBind.illust, false));
     }
 }

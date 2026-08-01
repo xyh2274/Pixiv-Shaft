@@ -3,11 +3,9 @@ package ceui.lisa.http;
 import java.util.HashMap;
 import java.util.List;
 
-import ceui.lisa.model.ListArticle;
 import ceui.lisa.model.ListBookmarkTag;
 import ceui.lisa.model.ListComment;
 import ceui.lisa.model.ListIllust;
-import ceui.lisa.model.ListLive;
 import ceui.lisa.model.ListMangaOfSeries;
 import ceui.lisa.model.ListMangaSeries;
 import ceui.lisa.model.ListNovel;
@@ -75,13 +73,6 @@ public interface AppApi {
 
     @GET("v1/manga/recommended?include_privacy_policy=true&filter=for_android&include_ranking_illusts=true")
     Observable<RecmdIllust> getRecmdManga();
-
-    @GET("v1/novel/recommended?include_privacy_policy=true&filter=for_android&include_ranking_novels=true")
-    Observable<ListNovel> getRecmdNovel();
-
-    @GET("v1/novel/follow")
-    Observable<ListNovel> getBookedUserSubmitNovel(@Query("restrict") String restrict);
-
 
     @GET("v1/trending-tags/{type}?filter=for_android&include_translated_tag_results=true")
     Observable<ListTrendingtag> getHotTags(@Path("type") String type);
@@ -198,14 +189,6 @@ public interface AppApi {
 
     @GET("v1/user/novels")
     Observable<ListNovel> getUserSubmitNovel(@Query("user_id") int user_id);
-
-
-    @GET("v2/illust/follow")
-    Observable<ListIllust> getFollowUserIllust(@Query("restrict") String restrict);
-
-
-    @GET("v1/spotlight/articles?filter=for_android")
-    Observable<ListArticle> getArticles(@Query("category") String category);
 
 
     // 统一走 v2 + filter=for_ios:相比旧 v1/for_android 多带 is_accept_request / badge /
@@ -456,13 +439,10 @@ public interface AppApi {
     @GET("v1/user/mypixiv?filter=for_android")
     Observable<ListUser> getNiceFriend(@Query("user_id") int user_id);
 
-    //获取最新作品
+    //获取最新作品（插画/漫画）——发现页「最新」货架仍用它（LatestIllustRepo）。
+    //最新作品页三个 tab 已迁 feeds 框架，走 loxia 的 API.getNewIllusts/getNewNovels。
     @GET("v1/illust/new?filter=for_android")
     Observable<ListIllust> getNewWorks(@Query("content_type") String content_type);
-
-    //获取最新作品
-    @GET("v1/novel/new")
-    Observable<ListNovel> getNewNovels();
 
 
     @GET("/webview/v2/novel")
@@ -477,9 +457,6 @@ public interface AppApi {
     @POST("v1/user/profile/edit")
     Observable<NullResponse> updateUserProfile(@Part List<MultipartBody.Part> parts);
 
-
-    @GET("v1/live/list")
-    Observable<ListLive> getLiveList(@Query("list_type") String list_type);
 
     @GET("v1/illust/bookmark/users?filter=for_android")
     Observable<ListSimpleUser> getUsersWhoLikeThisIllust(@Query("illust_id") int illust_id);
@@ -509,9 +486,6 @@ public interface AppApi {
     @GET("v1/user/profile/presets")
     Observable<Preset> getPresets();
 
-    @GET("v2/illust/mypixiv")
-    Observable<ListIllust> getNiceFriendIllust();
-
     @GET("v1/novel/mypixiv")
     Observable<ListNovel> getNiceFriendNovel();
 
@@ -537,10 +511,6 @@ public interface AppApi {
 
     @GET
     Observable<ListNovelOfSeries> getNextSeriesNovel(@Url String next_url);
-
-    @GET
-    Observable<ListArticle> getNextArticles(@Url String next_url);
-
 
     // 添加小说书签 相同id只能有1个 不同页数会直接覆盖
     @FormUrlEncoded

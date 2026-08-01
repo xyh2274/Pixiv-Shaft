@@ -223,9 +223,6 @@
             android:name=".activities.VPActivity"
             android:theme="@style/SplashTheme" />
         <activity
-            android:name=".activities.NovelActivity"
-            android:theme="@style/SplashTheme" />
-        <activity
             android:name="ceui.pixiv.ui.slideshow.SlideshowActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
             android:theme="@style/SlideshowTheme" />
@@ -281,6 +278,10 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/v3_recommend_card_widget_info" />
         </receiver>
+
+        <receiver
+            android:name="ceui.pixiv.widget.WidgetBookmarkReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

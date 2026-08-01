@@ -6,9 +6,13 @@ import static android.provider.DocumentsContract.EXTRA_INITIAL_URI;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.provider.DocumentsContract;
+import android.text.TextUtils;
 import android.widget.TextView;
 
 import androidx.annotation.Nullable;
+import androidx.documentfile.provider.DocumentFile;
 
 import com.blankj.utilcode.util.FileUtils;
 import com.blankj.utilcode.util.UriUtils;
@@ -30,7 +34,9 @@ import ceui.lisa.utils.Common;
 import ceui.lisa.utils.Params;
 import ceui.lisa.utils.Settings;
 import ceui.loxia.MoonSync;
+import ceui.pixiv.download.DownloadsRegistry;
 import ceui.pixiv.session.SessionManager;
+import ceui.pixiv.ui.bulk.UgoiraEngine;
 
 /** 设置 · 备份与缓存 */
 public class FragmentSettingsData extends SettingsPageFragment<FragmentSettingsDataBinding> {
@@ -62,7 +68,7 @@ public class FragmentSettingsData extends SettingsPageFragment<FragmentSettingsD
                             IllustDownload.downloadBackupFile((BaseActivity<?>) mActivity, "Shaft-Backup.json", backupString, new Callback<Uri>() {
                                 @Override
                                 public void doSomething(Uri t) {
-                                    Common.showToast(getString(R.string.backup_success) + Settings.FILE_PATH_BACKUP);
+                                    Common.showToast(getString(R.string.backup_success) + backupTargetFolder());
                                 }
                             });
                             dialog.dismiss();
@@ -136,9 +142,24 @@ public class FragmentSettingsData extends SettingsPageFragment<FragmentSettingsD
 
         loadCacheSizeAsync(baseBind.gifCacheSize, LegacyFile.gifCacheFolder(mContext));
         baseBind.clearGifCache.setOnClickListener(v -> {
-            FileUtils.deleteAllInDir(LegacyFile.gifCacheFolder(mContext));
-            Common.showToast(getString(R.string.success_clearGifCache), 2);
-            loadCacheSizeAsync(baseBind.gifCacheSize, LegacyFile.gifCacheFolder(mContext));
+            // 删除走子线程:gif 缓存一条动图就是 zip + 上百张解压帧 + 成品 gif 三份,
+            // 重度用户上 GB,在点击回调里同步 deleteAllInDir 会直接 ANR。
+            final File gifCache = LegacyFile.gifCacheFolder(mContext);
+            final TextView sizeText = baseBind.gifCacheSize;
+            sizeText.setText("…");
+            new Thread(() -> {
+                FileUtils.deleteAllInDir(gifCache);
+                // 播放引擎的内存表还指着刚被删掉的文件。不清的话回详情页会命中
+                // peekReadyInMemory → Glide 加载失败 → 用户看到一个莫名其妙的「重试」。
+                UgoiraEngine.invalidateAll();
+                sizeText.post(() -> {
+                    if (!isAdded()) {
+                        return;
+                    }
+                    Common.showToast(getString(R.string.success_clearGifCache), 2);
+                    loadCacheSizeAsync(sizeText, gifCache);
+                });
+            }, "gif-cache-clear").start();
         });
 
         // 清除批量下载关联数据 —— illust_download_table / download_queue 两张表
@@ -147,6 +168,62 @@ public class FragmentSettingsData extends SettingsPageFragment<FragmentSettingsD
         // 已下载的内容仍能在系统相册看到。
         loadBulkDownloadCacheSizeAsync(baseBind.bulkDownloadCacheSize);
         baseBind.clearBulkDownloadCache.setOnClickListener(v -> showClearBulkDownloadConfirmDialog());
+    }
+
+    /**
+     * 备份成功提示里要展示的目录路径。备份文件经 OutPut.outPutBackupFile 走
+     * Bucket.Backup + "ShaftBackups/…",最终落点由当前存储配置决定,不再固定在
+     * Download:非 SAF(图库/下载)是 Download/ShaftBackups(Settings.FILE_PATH_BACKUP);
+     * SAF 则落在用户所选 tree 下的 ShaftBackups。SAF 分支能解析出真实文件系统路径
+     * 就显示路径,否则退回文件夹显示名,绝不拼一个不存在的 /storage/… 误导用户(#940)。
+     */
+    private String backupTargetFolder() {
+        // 用 DownloadsRegistry.isSaf()(读实时配置)而不是 Shaft.sSettings.getDownloadWay():
+        // 后者切换到图库/下载时不会被回写,是过时字段。SAF 是全局一刀切,
+        // 图片存储是 SAF ⟺ 备份桶也是 SAF。
+        if (!DownloadsRegistry.isSaf()) {
+            return Settings.FILE_PATH_BACKUP;
+        }
+        String rootUri = Shaft.sSettings.getRootPathUri();
+        if (TextUtils.isEmpty(rootUri)) {
+            return Settings.FILE_PATH_BACKUP; // isSaf 为真时 rootPathUri 一定已落库,纯兜底
+        }
+        Uri treeUri = Uri.parse(rootUri);
+        String fsPath = safTreeToFsPath(treeUri);
+        if (fsPath != null) {
+            return fsPath + "/ShaftBackups";
+        }
+        // 云端/非外部存储 provider 解析不出真实路径 —— 显示文件夹名而不是假路径
+        DocumentFile tree = DocumentFile.fromTreeUri(mContext, treeUri);
+        String name = tree != null ? tree.getName() : null;
+        return TextUtils.isEmpty(name) ? "" : name + "/ShaftBackups";
+    }
+
+    /**
+     * 把 ExternalStorageProvider 的 tree URI 翻成真实文件系统路径。逻辑与
+     * SafBackend.resolveFsPath 一致(那边处理 document URI,这里处理 tree URI):
+     * 只有 com.android.externalstorage.documents 暴露可翻译的 "volume:relative"
+     * docId,其它 provider(Drive / Downloads 等)一律返回 null,交给上层走文件夹名兜底。
+     */
+    private static String safTreeToFsPath(Uri treeUri) {
+        if (!"com.android.externalstorage.documents".equals(treeUri.getAuthority())) {
+            return null;
+        }
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            String[] parts = docId.split(":", 2);
+            if (parts.length != 2) {
+                return null;
+            }
+            String volume = parts[0];
+            String relative = parts[1];
+            String root = "primary".equalsIgnoreCase(volume)
+                    ? Environment.getExternalStorageDirectory().getAbsolutePath()
+                    : "/storage/" + volume;
+            return relative.isEmpty() ? root : root + "/" + relative;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @Override

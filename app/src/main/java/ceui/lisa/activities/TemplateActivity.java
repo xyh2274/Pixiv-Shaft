@@ -10,6 +10,7 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentManager;
+import androidx.core.content.IntentCompat;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -19,66 +20,45 @@ import com.jaredrummler.android.colorpicker.ColorPickerDialogListener;
 import ceui.lisa.R;
 import ceui.lisa.databinding.ActivityFragmentBinding;
 import ceui.lisa.fragments.FragmentAboutApp;
-import ceui.lisa.fragments.FragmentBookedTag;
+import ceui.pixiv.ui.collection.BookedTagFeedFragment;
 import ceui.lisa.fragments.FragmentCollection;
-import ceui.lisa.fragments.FragmentColors;
-import ceui.lisa.fragments.FragmentDiscovery;
-import ceui.lisa.fragments.FragmentDoing;
 import ceui.lisa.fragments.FragmentDonate;
 import ceui.lisa.fragments.FragmentEditAccount;
 import ceui.lisa.fragments.FragmentEditFile;
-import ceui.lisa.fragments.FragmentFeature;
+import ceui.pixiv.ui.feature.FeatureFeedFragment;
 import ceui.lisa.fragments.FragmentFileName;
-import ceui.lisa.fragments.FragmentFollowUser;
-import ceui.lisa.fragments.FragmentHistory;
 import ceui.lisa.fragments.FragmentHistoryTabs;
 import ceui.lisa.fragments.FragmentImageDetail;
-import ceui.lisa.fragments.FragmentLikeNovel;
-import ceui.lisa.fragments.FragmentListSimpleUser;
-import ceui.lisa.fragments.FragmentLive;
+import ceui.pixiv.ui.user.LikeUsersFeedFragment;
 import ceui.lisa.fragments.FragmentLocalUsers;
 import ceui.lisa.fragments.FragmentLogin;
-import ceui.lisa.fragments.FragmentMangaSeries;
-import ceui.lisa.fragments.FragmentMangaSeriesDetail;
+import ceui.pixiv.ui.user.UserMangaSeriesFeedFragment;
 import ceui.lisa.fragments.FragmentMarkdown;
 import ceui.lisa.fragments.FragmentNew;
 import ceui.lisa.fragments.FragmentNewNovel;
-import ceui.lisa.fragments.FragmentNewNovels;
-import ceui.lisa.fragments.FragmentNiceFriend;
 import ceui.pixiv.ui.novel.reader.NovelReaderV3Fragment;
 import ceui.pixiv.ui.comic.reader.ComicReaderV3Fragment;
 import ceui.pixiv.ui.novel.NovelSeriesFragment;
 import ceui.pixiv.ui.novel.NovelTextFragment;
-import ceui.lisa.fragments.FragmentNovelMarkers;
-import ceui.lisa.fragments.FragmentNovelSeries;
-import ceui.lisa.fragments.FragmentPopularNovel;
+import ceui.pixiv.ui.novel.NovelMarkersFeedFragment;
+import ceui.pixiv.ui.user.UserNovelSeriesFeedFragment;
 import ceui.lisa.fragments.FragmentPv;
-import ceui.lisa.fragments.FragmentRecmdUser;
-import ceui.lisa.fragments.FragmentRelatedIllust;
-import ceui.lisa.fragments.FragmentRelatedUser;
+import ceui.pixiv.ui.detail.RelatedIllustFeedFragment;
+import ceui.pixiv.ui.user.RelatedUserFeedFragment;
 import ceui.lisa.fragments.FragmentSAF;
-import ceui.lisa.fragments.FragmentSB;
 import ceui.lisa.fragments.FragmentSearch;
-import ceui.lisa.fragments.FragmentSearchUser;
 import ceui.lisa.fragments.FragmentSettingsHub;
 import ceui.lisa.fragments.SettingsCatalog;
-import ceui.lisa.fragments.FragmentUserIllustByTag;
+import ceui.pixiv.ui.user.UserIllustByTagFeedFragment;
 import ceui.lisa.fragments.FragmentUserInfo;
-import ceui.lisa.fragments.FragmentUserManga;
-import ceui.lisa.fragments.FragmentUserNovel;
 import ceui.lisa.fragments.FragmentViewPager;
 import ceui.lisa.fragments.FragmentWebView;
-import ceui.lisa.fragments.FragmentWhoFollowThisUser;
 import ceui.lisa.fragments.FragmentWorkSpace;
-import ceui.lisa.fragments.RecmdUserMap;
-import ceui.lisa.fragments.RecmdUserSnapshot;
 import ceui.lisa.helper.BackHandlerHelper;
 import ceui.lisa.models.IllustsBean;
 import ceui.lisa.models.NovelBean;
 import ceui.lisa.models.UserBean;
-import ceui.lisa.utils.Local;
 import ceui.lisa.utils.Params;
-import ceui.lisa.utils.ReverseResult;
 import ceui.loxia.ObjectPool;
 import ceui.loxia.ObjectType;
 import ceui.loxia.flag.FlagDescFragment;
@@ -116,12 +96,12 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 case "相关作品": {
                     int id = intent.getIntExtra(Params.ILLUST_ID, 0);
                     String title = intent.getStringExtra(Params.ILLUST_TITLE);
-                    return FragmentRelatedIllust.newInstance(id, title);
+                    return RelatedIllustFeedFragment.newInstance(id, title);
                 }
                 case "浏览记录":
                     return new FragmentHistoryTabs();
                 case "稍后再看":
-                    return new ceui.pixiv.ui.watchlater.WatchLaterFragment();
+                    return new ceui.pixiv.ui.watchlater.WatchLaterFeedFragment();
                 case "网页链接": {
                     String url = intent.getStringExtra(Params.URL);
                     String title = intent.getStringExtra(Params.TITLE);
@@ -133,45 +113,34 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 case "设置分类":
                     return SettingsCatalog.fragmentFor(
                             intent.getStringExtra(SettingsCatalog.EXTRA_CATEGORY));
-                case "推荐用户": {
-                    // Paired with FragmentRight#seeMore: the producer stashes
-                    // the Feed horizontal preview's snapshot under a random
-                    // key in RecmdUserMap and passes the key here. We remove
-                    // it on consume so the map doesn't leak.
-                    String recmdKey = intent.getStringExtra(Params.USER_MODEL);
-                    if (recmdKey == null) {
-                        return new FragmentRecmdUser();
-                    }
-                    RecmdUserSnapshot snapshot = RecmdUserMap.store.remove(recmdKey);
-                    if (snapshot == null) {
-                        return new FragmentRecmdUser();
-                    }
-                    return new FragmentRecmdUser(snapshot.items, snapshot.nextUrl);
-                }
+                case "推荐用户":
+                    // 与 FragmentRight#seeMore 配对：货架把自己那批快照存进 RecmdUserHandoff，
+                    // 只把 key 传过来。取用/清理都归 RecmdUserFeedFragment 自己（数据落进 VM，
+                    // 旋转不重拉；key 为 null 或 map 已失效时它自己退化成网络首屏）。
+                    return ceui.pixiv.ui.user.RecmdUserFeedFragment.newInstance(
+                            intent.getStringExtra(Params.USER_MODEL));
                 case "特辑":
                     return new FragmentPv();
-                case "搜索用户": {
-                    String keyword = intent.getStringExtra(EXTRA_KEYWORD);
-                    return FragmentSearchUser.newInstance(keyword);
+                case "以图搜图": {
+                    // 搜索本身由 WebView 发（引擎都在 Cloudflare 质询后面，见 ReverseImage），
+                    // 这里只是把引擎上传页和待搜图片转交过去。
+                    String engineUrl = intent.getStringExtra(Params.URL);
+                    String engineName = intent.getStringExtra(Params.TITLE);
+                    Uri imageUri = IntentCompat.getParcelableExtra(
+                            intent, Params.REVERSE_SEARCH_IMAGE_URI, Uri.class);
+                    return FragmentWebView.newInstance(engineName, engineUrl, imageUri);
                 }
-                case "以图搜图":
-                    ReverseResult result = intent.getParcelableExtra(Params.REVERSE_SEARCH_RESULT);
-                    Uri imageUri = intent.getParcelableExtra(Params.REVERSE_SEARCH_IMAGE_URI);
-                    return FragmentWebView.newInstance(result.getTitle(), result.getUrl(), result.getResponseBody(), result.getMime(), result.getEncoding(), result.getHistory_url(), imageUri);
                 case "相关评论": {
                     return getCommentsFragment(intent);
                 }
                 case "账号管理":
                     return new FragmentLocalUsers();
                 case "按标签筛选": {
-                    return FragmentBookedTag.newInstance(intent.getIntExtra(Params.DATA_TYPE, 0), intent.getStringExtra(EXTRA_KEYWORD));
+                    return BookedTagFeedFragment.newInstance(intent.getIntExtra(Params.DATA_TYPE, 0), intent.getStringExtra(EXTRA_KEYWORD));
                 }
-                case "按标签收藏": {
-                    int id = intent.getIntExtra(Params.ILLUST_ID, 0);
-                    String type = intent.getStringExtra(Params.DATA_TYPE);
-                    String[] tagNames = intent.getStringArrayExtra(Params.TAG_NAMES);
-                    return FragmentSB.newInstance(id, type, tagNames);
-                }
+                // 「按标签收藏」不再走整页路由 —— 从右侧 push 进来一张 activity 对「就地收藏」
+                // 这种轻动作太重。现在由 ceui.pixiv.ui.bookmark.SelectTagBottomSheet 以 MD3
+                // bottom sheet 弹出，SelectTagFeedFragment 退化成它的列表 child。
                 case "关于软件":
                     return new FragmentAboutApp();
                 case "批量下载队列":
@@ -183,11 +152,19 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                     // feeds 框架版画廊，替代 legacy FragmentWalkThrough
                     return new ceui.pixiv.ui.home.WalkthroughFeedFragment();
                 case "正在关注":
-                    return FragmentFollowUser.newInstance(
+                    // feeds 框架版，替代 legacy FragmentFollowUser + FollowUserRepo + UAdapter
+                    return ceui.pixiv.ui.user.FollowUserFeedFragment.newInstance(
                             getIntent().getIntExtra(Params.USER_ID, 0),
                             Params.TYPE_PUBLIC, true);
                 case "好P友":
-                    return new FragmentNiceFriend();
+                    // feeds 框架版，替代 legacy FragmentNiceFriend + NiceFriendRepo + UAdapter。
+                    // legacy 直接从 Activity 的 intent 读 USER_ID（它没有 newInstance），
+                    // 新版收进 arguments，故这里显式传。
+                    return ceui.pixiv.ui.user.NiceFriendFeedFragment.newInstance(
+                            intent.getIntExtra(Params.USER_ID, 0));
+                case "好P友作品":
+                    // feeds 框架版好P友作品流，替代 legacy FragmentNiceFriendIllust
+                    return new ceui.pixiv.ui.home.NiceFriendIllustFeedFragment();
                 case "搜索":
                     return new FragmentSearch();
                 case "详细信息":
@@ -195,9 +172,11 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 case "最新作品":
                     return new FragmentNew();
                 case "粉丝":
-                    return FragmentWhoFollowThisUser.newInstance(intent.getIntExtra(Params.USER_ID, 0));
+                    // feeds 框架版，替代 legacy FragmentWhoFollowThisUser + WhoFollowThisUserRepo + UAdapter
+                    return ceui.pixiv.ui.user.UserFansFeedFragment.newInstance(
+                            intent.getIntExtra(Params.USER_ID, 0));
                 case "喜欢这个作品的用户":
-                    return FragmentListSimpleUser.newInstance((IllustsBean) intent.getSerializableExtra(Params.CONTENT));
+                    return LikeUsersFeedFragment.newInstance((IllustsBean) intent.getSerializableExtra(Params.CONTENT));
                 case "小说系列详情": {
                     // Legacy 路由——桥接到新页 NovelSeriesFragment。保留 case
                     // 兼容外部深链或仍在路上的字符串拼接调用；内部入口都已迁到
@@ -212,14 +191,16 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                             true, intent.getIntExtra(Params.INITIAL_OFFSET, 0),
                             intent.getStringExtra(Params.TARGET_DATE));
                 case "插画标签作品": // issue #569: 按 Tag 筛选画师插画
-                    return FragmentUserIllustByTag.newInstance(intent.getIntExtra(Params.USER_ID, 0),
+                    return UserIllustByTagFeedFragment.newInstance(intent.getIntExtra(Params.USER_ID, 0),
                             intent.getStringExtra(Params.KEY_WORD));
                 case "约稿方案详情":
                     return ceui.pixiv.ui.user.RequestPlanDetailFragment.newInstance(
                             (ceui.pixiv.ui.user.RequestPlan) intent.getSerializableExtra(Params.CONTENT),
                             (ceui.loxia.User) intent.getSerializableExtra(Params.USER_MODEL));
                 case "漫画作品":
-                    return FragmentUserManga.newInstance(intent.getIntExtra(Params.USER_ID, 0),
+                    // feeds 框架版,替代 legacy FragmentUserManga
+                    return ceui.pixiv.ui.user.UserMangaFeedFragment.newInstance(
+                            intent.getIntExtra(Params.USER_ID, 0),
                             true, intent.getIntExtra(Params.INITIAL_OFFSET, 0),
                             intent.getStringExtra(Params.TARGET_DATE));
                 case "插画/漫画收藏": {
@@ -234,19 +215,21 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                     return new ceui.pixiv.ui.download.DownloadManagerV3Fragment();
                 case "推荐漫画":
                     return ceui.pixiv.ui.home.RecmdMangaFeedFragment.newInstance();
-                case "热度小说":
-                    return FragmentPopularNovel.newInstance(intent.getStringExtra(Params.KEY_WORD));
                 case "推荐小说":
                     return new FragmentNewNovel();
                 case "小说收藏": {
                     // STAR_TYPE / KEY_WORD 可选：同义词词典管理页跳转时带上（issue #904）
                     String novelStarType = intent.getStringExtra(Params.STAR_TYPE);
-                    return FragmentLikeNovel.newInstance(intent.getIntExtra(Params.USER_ID, 0),
+                    // feeds 框架版，替代 legacy FragmentLikeNovel + LikeNovelRepo + NAdapter
+                    return ceui.pixiv.ui.collection.LikeNovelFeedFragment.newInstance(
+                            intent.getIntExtra(Params.USER_ID, 0),
                             novelStarType != null ? novelStarType : Params.TYPE_PUBLIC, true,
                             intent.getStringExtra(Params.KEY_WORD));
                 }
                 case "小说作品":
-                    return FragmentUserNovel.newInstance(intent.getIntExtra(Params.USER_ID, 0));
+                    // feeds 框架版,替代 legacy FragmentUserNovel
+                    return ceui.pixiv.ui.user.UserNovelFeedFragment.newInstance(
+                            intent.getIntExtra(Params.USER_ID, 0));
                 case "小说详情": {
                     NovelBean bean = (NovelBean) intent.getSerializableExtra(Params.CONTENT);
                     long tid = bean != null ? bean.getId() : intent.getLongExtra(Params.NOVEL_ID, 0L);
@@ -308,6 +291,9 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 case "翻译模型下载":
                     return ceui.pixiv.ui.translate.TranslationModelDownloadFragment.newInstance(
                             intent.getStringExtra("translation_model_name"));
+                case "RIFE补帧模型下载":
+                    return ceui.pixiv.ui.interpolate.RifeDownloadFragment.newInstance(
+                            intent.getStringExtra("rife_model_name"));
                 case "漫画OCR模型下载":
                     return ceui.pixiv.ui.translate.MangaOcrDownloadFragment.newInstance(
                             intent.getStringExtra("manga_ocr_model_name"));
@@ -337,8 +323,6 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 }
                 case "编辑个人资料":
                     return new FragmentEditFile();
-                case "热门直播":
-                    return new FragmentLive();
                 case "标签屏蔽记录":
                     return FragmentViewPager.newInstance(Params.VIEW_PAGER_MUTED);
                 case "修改命名方式":
@@ -352,9 +336,10 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 case "捐赠":
                     return FragmentDonate.newInstance();
                 case "关注者的小说":
-                    return new FragmentNewNovels();
+                    // feeds 版(替代 legacy FragmentNewNovels);独立页带 toolbar,restrict 走默认「全部」
+                    return ceui.pixiv.ui.dynamic.FollowingNovelFeedFragment.newInstance();
                 case "漫画系列作品":
-                    return FragmentMangaSeries.newInstance(intent.getIntExtra(Params.USER_ID, 0));
+                    return UserMangaSeriesFeedFragment.newInstance(intent.getIntExtra(Params.USER_ID, 0));
                 case "漫画系列详情": {
                     // 迁到 V3 漫画系列详情页 IllustSeriesFragment（标题优先的单话列表，
                     // 不再是旧瀑布流）。系列 id 兼容旧调用的 MANGA_SERIES_ID(int) 与
@@ -366,9 +351,9 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                     return ceui.pixiv.ui.detail.IllustSeriesFragment.Companion.newInstance(sid);
                 }
                 case "小说系列作品":
-                    return new FragmentNovelSeries();
+                    return UserNovelSeriesFeedFragment.newInstance(intent.getIntExtra(Params.USER_ID, 0));
                 case "精华列":
-                    return new FragmentFeature();
+                    return new FeatureFeedFragment();
                 case "我的作业环境":
                     return new FragmentWorkSpace();
                 case "PrimeTagsList":
@@ -383,8 +368,6 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                     assert name != null;
 
                     return PrimeTagDetailFragment.Companion.newInstance(name, path);
-                case "任务中心":
-                    return new FragmentDoing();
                 case "我的插画收藏":
                     return FragmentCollection.newInstance(0);
                 case "我的小说收藏":
@@ -394,9 +377,10 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                 case "我的关注":
                     return FragmentCollection.newInstance(2);
                 case "小说书签":
-                    return new FragmentNovelMarkers();
+                    return new NovelMarkersFeedFragment();
                 case "主题颜色":
-                    return new FragmentColors();
+                    // feeds 框架版(替代 legacy FragmentColors);静态目录单页,带 toolbar
+                    return new ceui.pixiv.ui.settings.ThemeColorFeedFragment();
                 case "测试测试":
                     return new FragmentSAF();
                 case "举报插画":
@@ -415,24 +399,37 @@ public class TemplateActivity extends BaseActivity<ActivityFragmentBinding> impl
                             intent.getIntExtra(FlagDescFragment.FlagObjectTypeKey, 0)
                     );
                 case "相关用户":
-                    return FragmentRelatedUser.newInstance(intent.getIntExtra(Params.USER_ID, 0));
+                    return RelatedUserFeedFragment.newInstance(intent.getIntExtra(Params.USER_ID, 0));
                 case "Markdown":
                     String url = intent.getStringExtra(Params.URL);
                     return FragmentMarkdown.newInstance(url);
                 case "版本历史":
                     return new ceui.lisa.update.FragmentVersionHistory();
                 case "发现":
-                    return FragmentDiscovery.newInstance();
+                    // feeds 框架版发现(算法流)，替代 legacy FragmentDiscovery
+                    return new ceui.pixiv.ui.discovery.DiscoveryFeedFragment();
                 case "当前最热":
                     return new ceui.pixiv.ui.recommend.FragmentRecentRecommend();
                 case "站长推荐":
                     return new ceui.pixiv.ui.recommend.FragmentSiteRecommend();
                 case "画师榜":
-                    return ceui.pixiv.ui.recommend.FragmentArtistRank.newInstance("total");
+                    return ceui.pixiv.ui.recommend.ArtistRankFeedFragment.newInstance("total");
                 case "画师均分榜":
-                    return ceui.pixiv.ui.recommend.FragmentArtistRank.newInstance("avg");
+                    return ceui.pixiv.ui.recommend.ArtistRankFeedFragment.newInstance("avg");
                 case "浏览量榜":
-                    return new ceui.pixiv.ui.recommend.FragmentViewRank();
+                    return ceui.pixiv.ui.recommend.ViewRankFeedFragment.newInstance();
+                case "收藏榜":
+                    return ceui.pixiv.ui.recommend.BookmarkRankFeedFragment.newInstance(null);
+                case "AI榜":
+                    // 同一个 Fragment,多带一个 ?ai=only(同画师榜/均分榜共用 ArtistRankFeedFragment)
+                    return ceui.pixiv.ui.recommend.BookmarkRankFeedFragment.newInstance(
+                            ceui.pixiv.ui.recommend.BookmarkRankFeedFragmentKt.AI_ONLY);
+                case "年代榜":
+                    return ceui.pixiv.ui.recommend.YearRankFragment.newInstance();
+                case "标签榜":
+                    return ceui.pixiv.ui.recommend.TagRankFragment.newInstance();
+                case "壁纸榜":
+                    return ceui.pixiv.ui.recommend.WallpaperRankFragment.newInstance();
                 case "操作记录":
                     return new ceui.pixiv.ui.recommend.FragmentEventHistory();
                 case "批量下载Debug":

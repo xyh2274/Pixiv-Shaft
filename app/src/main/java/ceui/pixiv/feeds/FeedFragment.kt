@@ -1,9 +1,12 @@
 package ceui.pixiv.feeds
 
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.view.View
-import android.widget.Toast
+import android.widget.FrameLayout
+import androidx.annotation.ColorInt
 import androidx.annotation.LayoutRes
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -15,9 +18,15 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import androidx.viewbinding.ViewBinding
 import ceui.lisa.R
 import ceui.lisa.databinding.FragmentFeedBinding
+import ceui.lisa.utils.V3Palette
+import ceui.loxia.getHumanReadableMessage
+import ceui.loxia.requireNetworkStateManager
+import ceui.pixiv.utils.NetworkStateManager
+import com.hjq.toast.Toaster
 import kotlinx.coroutines.launch
 
 /**
@@ -53,12 +62,31 @@ abstract class FeedFragment(
      */
     protected open val applyBottomSafeInset: Boolean = false
 
+    /**
+     * 滚到底是否自动追加下一页。货架类（只展示第一页的横向 rail）覆写为 false：
+     * 数据源照常带回真实 nextCursor（[FeedViewModel.currentCursor] 仍可交接给「查看更多」整页续读），
+     * 只是本列表自己不再往后翻——对齐 legacy 那些 `initNextApi=null` + `setEnableLoadMore(false)` 的货架。
+     */
+    protected open val loadMoreEnabled: Boolean = true
+
+    /**
+     * 是否允许下拉刷新。与 [loadMoreEnabled] 对称：横向 rail / 嵌在别人滚动容器里的货架覆写为 false
+     * （它们的手势归宿主，自己吃掉下拉会打架）。
+     *
+     * 有这个钩子之前，唯一需要它的页面只能伸手进 `feedBinding.feedRefreshLayout.isEnabled = false`——
+     * 那是全仓唯一一处绕过框架直操内部 binding 的地方，正是「缺了对称钩子」逼出来的。
+     */
+    protected open val refreshEnabled: Boolean = true
+
     private var _binding: FragmentFeedBinding? = null
     protected val feedBinding: FragmentFeedBinding
         get() = checkNotNull(_binding) { "view 尚未创建或已销毁" }
 
     protected var feedAdapter: FeedAdapter? = null
         private set
+
+    /** 首屏是否用瀑布流骨架图（否则 fallback 转圈圈）。在 onViewCreated 按布局定，render 只读它。 */
+    private var skeletonEnabled: Boolean = false
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -68,12 +96,11 @@ abstract class FeedFragment(
         val binding = FragmentFeedBinding.bind(feedRoot)
         _binding = binding
 
-        // 裸 fragment_feed 自带列表底色（对齐 legacy fragment_base_list 的内容区背景），
-        // 否则宿主布局的装饰背景（如 activity_multi_view_pager 根上的 ?attr/colorPrimary）
-        // 会从透明列表后面整页透出来；自定义 contentLayoutId 的页面（fragment_toolbar_feed
-        // 等 V3 页用 v3_bg）背景归自己的根布局管，这里不越权覆盖。
+        // 裸 fragment_feed 自带列表底色，否则宿主布局的装饰背景（如 activity_multi_view_pager
+        // 根上的 ?attr/colorPrimary）会从透明列表后面整页透出来；自定义 contentLayoutId 的页面
+        //（fragment_toolbar_feed 等）背景归自己的根布局管，这里不越权覆盖。
         if (view === feedRoot) {
-            feedRoot.setBackgroundResource(R.color.fragment_center)
+            feedRoot.setBackgroundColor(feedRootBackgroundColor)
         }
 
         // 底部 safe-area:裸 fragment_feed 铺到屏幕底(UserActivityV3 tab 等无底栏宿主),列表末尾
@@ -92,25 +119,108 @@ abstract class FeedFragment(
             ViewCompat.requestApplyInsets(listView)
         }
 
-        val adapter = FeedAdapter(
-            renderers = onCreateRenderers() + AppendFooterRenderer { feedViewModel.retryAppend() },
-            onNearEnd = { feedViewModel.loadMore() },
-        )
-        feedAdapter = adapter
+        installList(binding)
 
-        binding.feedListView.apply {
-            layoutManager = onCreateLayoutManager()
-            this.adapter = adapter
-            onListReady(this)
-        }
+        // 下拉刷新转圈 + 空态插画共用一个 palette：V3Palette.from 解析 ?attr/colorPrimary 并按当前
+        // uiMode 分深浅支。切主题/日夜都会重建 Activity → 走到这里重算，不用自己监听。
+        val palette = V3Palette.from(requireContext())
+
+        // 下拉刷新转圈：SwipeRefreshLayout 默认是 Material 蓝箭头 + #FAFAFA 近白底盘，既不跟主题
+        // 也不跟日夜（这两个颜色 XML 设不了，只能在这里设，所以收口在基类——6 个 feed 布局都是
+        // <include fragment_feed/>，共用同一个 feed_refresh_layout）。
+        // 箭头取 textAccent，对齐 ArtworkV3Fragment / UserActivityV3 刷新头的既有取色惯例；
+        // 底盘取 cardFill（「隐约带主题色的不透明悬浮底」，语义正是这块浮起的小圆饼），不换的话
+        // 暗色模式下是块白饼。两者日夜两支恒为「浅箭头深底 / 深箭头浅底」，对比度不会塌。
+        binding.feedRefreshLayout.setColorSchemeColors(palette.textAccent)
+        binding.feedRefreshLayout.setProgressBackgroundColorSchemeColor(palette.cardFill)
+        binding.feedRefreshLayout.isEnabled = refreshEnabled
         binding.feedRefreshLayout.setOnRefreshListener { feedViewModel.refresh() }
         binding.feedStateText.setOnClickListener { feedViewModel.refresh() }
 
+        // 空态/错误态的箱子插画：mipmap 是灰色描边，这里用主题色的派生色 tint。
+        // textAccent 是 readability-adjusted 的主题色（深色→提亮、浅色→压深，V3Palette 按当前
+        // uiMode 分支），比 legacy empty_layout 的裸 ?attr/colorPrimary 柔和且日夜双模都可读；
+        // 再压 60% alpha（SRC_IN）让它像插画而非实心色块。
+        binding.feedEmptyImage.imageTintList =
+            ColorStateList.valueOf(V3Palette.withAlpha(palette.textAccent, 0.6f))
+
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                feedViewModel.uiState.collect { state -> render(adapter, state) }
+                feedViewModel.uiState.collect { state -> render(state) }
             }
         }
+
+        // 网络恢复自动重试：只认 NONE→online 的迁移，跳过 observe 注册时的粘性首发
+        //（判定对齐 [ceui.pixiv.ui.task.PageLoadRetryController]）。全屏错误自动整页重刷、
+        // 追加错误自动续上 footer——两者都只在用户本来就无事可做的错误态触发，幂等且不打扰。
+        // 「有内容兜底的刷新失败」刻意不自动 refresh：整代替换会清表回顶，把正在浏览
+        // 缓存内容的用户从半路拽走。
+        var lastNetworkType: NetworkStateManager.NetworkType? = null
+        requireNetworkStateManager().networkState.observe(viewLifecycleOwner) { type ->
+            val wasOffline = lastNetworkType == NetworkStateManager.NetworkType.NONE
+            lastNetworkType = type
+            if (!wasOffline || !type.isOnline) return@observe
+            val state = feedViewModel.uiState.value
+            when {
+                state.showFullscreenError -> feedViewModel.refresh()
+                state.append is LoadState.Error -> feedViewModel.retryAppend()
+            }
+        }
+    }
+
+    /**
+     * 装配列表：Renderer / Adapter / LayoutManager / 骨架图。[onViewCreated] 装一次，
+     * [rebuildList] 在运行时换列表形态时重装。
+     */
+    private fun installList(binding: FragmentFeedBinding) {
+        val listView = binding.feedListView
+        // 重装时先卸掉上一轮留下的东西：decoration 会一层层叠加，骨架会重复堆在容器里
+        while (listView.itemDecorationCount > 0) {
+            listView.removeItemDecorationAt(0)
+        }
+        binding.feedSkeleton.removeAllViews()
+
+        val adapter = FeedAdapter(
+            renderers = onCreateRenderers() + AppendFooterRenderer { feedViewModel.retryAppend() },
+            onNearEnd = { if (loadMoreEnabled) feedViewModel.loadMore() },
+        )
+        feedAdapter = adapter
+
+        val layoutManager = onCreateLayoutManager()
+        // 首屏骨架图：按布局挑一种（瀑布流 / 竖向小说卡），null = 本页不用骨架 → render 里走转圈圈。
+        val skeleton = onCreateSkeletonView(layoutManager)
+        skeletonEnabled = skeleton != null
+        if (skeleton != null) {
+            binding.feedSkeleton.addView(
+                skeleton,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        listView.layoutManager = layoutManager
+        // 必须是 setAdapter 而不是 swapAdapter：重装时 viewType 的含义会整个换掉（时间线卡和
+        // 瀑布流卡都是 0 号），setAdapter 的 compatibleWithPrevious=false 会让 RecyclerView 清掉
+        // 旧 pool，否则上一种卡的 ViewHolder 会被派给新 Renderer 当场 ClassCastException。
+        // ⚠️ 由此推论：[onListReady] 里不要 setRecycledViewPool 装共享池——共享池 attachCount != 0
+        // 时 setAdapter 不清它，[rebuildList] 就会串类型。
+        listView.adapter = adapter
+        onListReady(listView)
+        // 必须记在 onListReady 之后：有的页面在那里主动 itemAnimator = null（历史页/事件页），
+        // 记早了换代结束会把 DefaultItemAnimator 装回它们身上，等于替它们把动画又打开。
+        listItemAnimator = listView.itemAnimator
+    }
+
+    /**
+     * 运行时重装列表：换一套 Renderer / LayoutManager，**数据留在 VM 里不重拉**
+     * （用于「同一份数据、两种排布」的页面，如动态页的时间线 ↔ 瀑布流切换）。
+     *
+     * 重装后当前 [FeedUiState] 会立刻重新 render 一遍，不必等下一次数据变化。
+     * 与 legacy 换 adapter 的语义一致：滚动位置会回到顶部。view 未创建时安全 no-op。
+     */
+    protected fun rebuildList() {
+        val binding = _binding ?: return
+        installList(binding)
+        render(feedViewModel.uiState.value)
     }
 
     override fun onResume() {
@@ -129,6 +239,29 @@ abstract class FeedFragment(
         super.onDestroyView()
     }
 
+    /**
+     * 裸 fragment_feed（没给自定义 contentLayoutId 的页面）刷的列表底色。
+     *
+     * 默认 v3_bg —— 对齐「发现」页 fragment_new_center 的底色，也是 V3 各页的统一底。
+     * 以前这里写死 legacy 的 fragment_center（夜间 #2A2A2A），比 v3_bg（夜间 #08080C）浅一大截，
+     * 结果是：宿主布局明明写了 v3_bg（如动态页的 user_recmd_fragment），列表一 attach 就被这层
+     * 基底盖成灰块，在 v3_bg 页面上糊出一条撞色横带。PivisionFeedFragment / FollowingIllustFeedFragment
+     * 都为此在 onViewCreated 里手动回刷过一遍——那类补丁现在改成覆写本属性即可。
+     *
+     * 是 @ColorInt 而不是 @ColorRes：嵌在主题派生色宿主里的列表（如动态页那张 sheet 用
+     * [V3Palette.cardFill]）要的是运行时算出来的色值，色值资源表达不了。
+     */
+    @get:ColorInt
+    protected open val feedRootBackgroundColor: Int
+        get() = ContextCompat.getColor(requireContext(), R.color.v3_bg)
+
+    /**
+     * 空列表时的文案，默认是通用的「居然啥也没有」。页面语义更具体时覆写
+     *（如「稍后再看列表是空的」）。错误态文案不走这里——那条是框架统一的「点击重试」。
+     */
+    protected open val emptyStateText: CharSequence
+        get() = getString(R.string.empty_list_1)
+
     /** 默认竖排线性；网格用 [gridLayoutManager]，瀑布流直接返回 StaggeredGridLayoutManager。 */
     protected open fun onCreateLayoutManager(): RecyclerView.LayoutManager {
         return LinearLayoutManager(requireContext())
@@ -137,14 +270,38 @@ abstract class FeedFragment(
     /** 列表就绪回调：加 ItemDecoration、共享 RecycledViewPool 等。 */
     protected open fun onListReady(listView: RecyclerView) {}
 
-    /** 屏幕上有内容时刷新失败的提示，默认 Toast；子类可覆盖。 */
-    protected open fun onRefreshFailedWithContent(throwable: Throwable) {
-        Toast.makeText(
-            requireContext(),
-            getString(R.string.list_load_failed_tap_retry),
-            Toast.LENGTH_SHORT,
-        ).show()
+    /**
+     * 首屏加载态画哪种骨架图；返回 null = 本页不用骨架，fallback 转圈圈。
+     *
+     * 默认只认瀑布流（[StaggeredGridLayoutManager]，列数跟随用户「每行几列」设置）——骨架必须
+     * 长得像自己那张卡，卡形状不一样的列表各自覆写（如 [ceui.pixiv.ui.common.NovelFeedFragment]
+     * 给竖向小说卡）。返回的 View 由基类塞进 feed_skeleton 容器并随视图销毁。
+     */
+    protected open fun onCreateSkeletonView(
+        layoutManager: RecyclerView.LayoutManager,
+    ): FeedSkeletonView? {
+        return if (layoutManager is StaggeredGridLayoutManager) {
+            FeedStaggeredSkeletonView(requireContext()).apply { spanCount = layoutManager.spanCount }
+        } else {
+            null
+        }
     }
+
+    /** 屏幕上有内容时刷新失败的提示，默认 Toast 出人话文案；子类可覆盖。 */
+    protected open fun onRefreshFailedWithContent(throwable: Throwable) {
+        Toaster.showShort(humanReadableErrorOf(throwable) ?: getString(R.string.list_load_failed_tap_retry))
+    }
+
+    /**
+     * 异常 → 人话，复用全 app 统一的映射（[getHumanReadableMessage]：服务端 user_message 优先，
+     * 断网 / 超时 / SSL / 反序列化按 AppError 分档取本地化文案）。映射自身出岔子（HttpException
+     * 错误体已被上一次渲染消费掉等）或映射出空白时返回 null，调用方退回通用文案——错误提示
+     * 这条路上不允许再抛出第二个异常。
+     */
+    protected fun humanReadableErrorOf(throwable: Throwable): String? =
+        runCatching { throwable.getHumanReadableMessage(requireContext()) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
 
     /** 回到列表顶部（tab 双击、toolbar 点击等场景）。view 未创建时安全 no-op。 */
     fun scrollToTop() {
@@ -179,26 +336,130 @@ abstract class FeedFragment(
      * （如新评论发出后滚回顶部高亮）在子类覆写，而不是自己拍延迟猜时机。默认 no-op。 */
     protected open fun onListCommitted(state: FeedUiState) {}
 
-    private fun render(adapter: FeedAdapter, state: FeedUiState) {
+    /** 上一次 render 提交过的整代代号，用于识别「这次是换了一代」。随 view 重建归零（那时 adapter 也是空的）。 */
+    private var lastRenderedGeneration: Int = 0
+
+    /** [installList] 记下的 itemAnimator 真值（含子类在 onListReady 里关掉动画的情形）。 */
+    private var listItemAnimator: RecyclerView.ItemAnimator? = null
+
+
+    /**
+     * 提交一整代新内容：先同步清空再整段插入，**不让 DiffUtil 参与**。
+     *
+     * `submitList(null)` 会走 AsyncListDiffer 的同步快路（整段 remove），紧接着对空表
+     * `submitList(新表)` 也是同步快路（整段 insert）—— 两次都不排后台 diff、不产生 move。
+     * 跨代 diff 的害处见 [FeedUiState.refreshGeneration]。
+     *
+     * 这一段还必须关掉 itemAnimator，理由有两层：
+     * - 观感：整段 remove + 整段 insert 会被 DefaultItemAnimator 演成一轮淡出淡入，而全新卡还得
+     *   等 Glide 出图，动画只会把「有的秒显、有的后到」放得更明显。整代替换的正确观感是
+     *   「内容就地换掉」，不是表演。
+     * - 稳定性：整段增删 + SGLM 的 predictive animation 正是 [ceui.lisa.helper.StaggeredManager]
+     *   专门吞 IndexOutOfBounds 的那个组合，没必要在这条路上惹它。
+     *
+     * ⚠️ 恢复必须 post 到下一帧，不能在 submitList 的回调里就地恢复：RecyclerView 是在
+     * **layout 时**才读 mItemAnimator 决定播不播动画的，而不是在 notifyItemRange* 那一刻；
+     * 上面两次提交都走同步快路，回调在本帧内就跑完了，就地恢复等于什么都没关掉。
+     * post 的这一帧里点赞恰好落地也只是少一次局部动画，不影响正确性。
+     */
+    private fun commitNewGeneration(
+        adapter: FeedAdapter,
+        displayList: List<FeedItem>,
+        state: FeedUiState,
+    ) {
+        val listView = feedBinding.feedListView
+        // 恢复值取 installList 记下的真值，**不要**在这里 `val a = listView.itemAnimator` 捕获后再装回：
+        // 那样两次换代若落在同一帧内（恢复的 post 还没跑），第二次捕获到的就是第一次摘空后的 null，
+        // 它的 post 会把 animator 永久设成 null。取真值则重入多少次都幂等。
+        listView.itemAnimator = null
+        adapter.submitList(null)
+        adapter.submitList(displayList) {
+            resetToTop(listView)
+            // view 可能在这一帧后就销毁；listView 是捕获的强引用，post 照常跑，只是往一个已 detach
+            // 的列表上设回 animator——无害且不泄漏（listView 随 view 一起回收）。
+            listView.post { listView.itemAnimator = listItemAnimator }
+            onListCommitted(state)
+        }
+    }
+
+    /**
+     * 把列表确定性地拨回顶部，并清掉 LayoutManager 的跨代残留。
+     *
+     * 清空→重填**不会**让 [StaggeredGridLayoutManager] 忘掉上一代的状态，两样都得手动清，
+     * 少一样就是一个用户看得见的 bug：
+     * - span 偏移 / lookup 是上一代的残留：某一列以为自己已经填到某个 y，新一代首屏那一列
+     *   顶部就空出一大块黑的。[StaggeredGridLayoutManager.invalidateSpanAssignments] 是唯一
+     *   能清掉它的公开 API。
+     * - `scrollToPosition(0)` 只给位置、不给偏移，SGLM 会拿旧 anchor 去凑出一个偏移 → 刷完
+     *   停在「顶部偏下」而不是顶部。必须用 `scrollToPositionWithOffset(0, 0)` 把偏移也定死。
+     *
+     * （[androidx.recyclerview.widget.GridLayoutManager] 继承自 [LinearLayoutManager]，走同一支。）
+     */
+    private fun resetToTop(listView: RecyclerView) {
+        when (val manager = listView.layoutManager) {
+            is StaggeredGridLayoutManager -> {
+                manager.invalidateSpanAssignments()
+                manager.scrollToPositionWithOffset(0, 0)
+            }
+
+            is LinearLayoutManager -> manager.scrollToPositionWithOffset(0, 0)
+            else -> manager?.scrollToPosition(0)
+        }
+    }
+
+    /** adapter 现取不缓存：[rebuildList] 换过 adapter 之后，长活的 uiState collector 不能再往旧的提交。 */
+    private fun render(state: FeedUiState) {
+        val adapter = feedAdapter ?: return
         val displayList = when (val append = state.append) {
             is LoadState.Loading, is LoadState.Error -> state.items + AppendFooterItem(append)
             else -> state.items
         }
-        adapter.submitList(displayList) { onListCommitted(state) }
+        // 整代替换（下拉刷新 / 冷启的缓存→网络）**且新旧两代真的会撕**时才绕开 DiffUtil，
+        // 见 [FeedUiState.refreshGeneration] 和 [wouldScrambleAcrossGenerations]。
+        // adapter 还空着（首屏、旋转重建、rebuildList 换过 adapter）时没有「旧代」可撕。
+        val newGeneration = state.refreshGeneration != lastRenderedGeneration
+        lastRenderedGeneration = state.refreshGeneration
+        if (newGeneration && adapter.itemCount > 0 && displayList.isNotEmpty() &&
+            needsCleanSwapAcrossGenerations(adapter.currentList, displayList)
+        ) {
+            commitNewGeneration(adapter, displayList, state)
+        } else {
+            adapter.submitList(displayList) { onListCommitted(state) }
+        }
 
         val binding = feedBinding
         binding.feedRefreshLayout.isRefreshing =
             state.refresh is LoadState.Loading && state.hasLoadedOnce
-        binding.feedLoading.isVisible = state.showFullscreenLoading
+
+        // 首屏加载：瀑布流 → 骨架图，其它 → 转圈圈。骨架 View 靠自身 isShown 自管 shimmer 动画。
+        val showSkeleton = skeletonEnabled && state.showFullscreenLoading
+        binding.feedSkeleton.isVisible = showSkeleton
+        val showSpinner = state.showFullscreenLoading && !showSkeleton
+        binding.feedLoading.isVisible = showSpinner
 
         val stateText = when {
-            state.showFullscreenError -> getString(R.string.list_load_failed_tap_retry)
-            state.showEmptyState -> getString(R.string.empty_list_1)
+            // 错误分档到文案（离线/超时/服务端 user_message/鉴权……），另起一行保住「点击重试」提示
+            state.showFullscreenError ->
+                humanReadableErrorOf((state.refresh as LoadState.Error).throwable)
+                    ?.let { "$it\n${getString(R.string.feed_error_tap_retry)}" }
+                    ?: getString(R.string.list_load_failed_tap_retry)
+            state.showEmptyState -> emptyStateText
             else -> null
         }
         binding.feedStateText.isVisible = stateText != null
         binding.feedStateText.text = stateText
-        binding.feedStateContainer.isVisible = state.showFullscreenLoading || stateText != null
+        // 插画跟着文案走：空态=箱子，错误态=路障锥(同款可爱 outline 风格),加载态(只有 spinner)隐藏。
+        // imageTintList(onViewCreated 设的派生色)在 setImageResource 后保留,两张图共用同一 tint。
+        val stateImage = when {
+            state.showFullscreenError -> R.drawable.ic_feed_error
+            state.showEmptyState -> R.mipmap.empty_img
+            else -> 0
+        }
+        if (stateImage != 0) {
+            binding.feedEmptyImage.setImageResource(stateImage)
+        }
+        binding.feedEmptyImage.isVisible = stateImage != 0
+        binding.feedStateContainer.isVisible = showSpinner || stateText != null
 
         // 有内容兜底时的刷新失败只提示一次，不打断浏览；已消费标记在 VM（旋转重建不重复提示）
         val refreshError = state.refresh as? LoadState.Error

@@ -631,8 +631,16 @@ data class WebResponse<T> (
     val body: T? = null,
 ) : Serializable
 
+// 网页 ajax /ajax/illust/{id}/pages 的 body 元素:每一 P 的真实原图宽高。
+// app-api 的 meta_pages 每项只有 image_urls、不带宽高,这里补上,供详情页多 P 下载前预置展示高度。
+// 只取宽高(urls 等其余字段 gson 忽略)。见 IllustAdapter.seedPageDimensions。
+data class WebIllustPage(
+    val width: Int = 0,
+    val height: Int = 0,
+) : Serializable
+
 // issue #569: 网页版「按 Tag 筛选画师作品」接口 /ajax/user/{id}/illusts/tag 的响应体。
-// works 里是精简 work 对象(方图 url + 字符串 tags + 宽高),由 UserIllustTagRepo 映射成 IllustsBean。
+// works 里是精简 work 对象(方图 url + 字符串 tags + 宽高),由 UserIllustByTagFeedSource.toIllustsBean 映射成 IllustsBean。
 data class UserTagIllustBody(
     val works: List<UserTagIllust>? = null,
     val total: Int = 0,
@@ -748,6 +756,19 @@ data class Series (
 
 data class NovelResponse(
     val novels: List<Novel> = listOf(),
+    val next_url: String? = null
+) : Serializable, KListShow<Novel> {
+    override val displayList: List<Novel> get() = novels
+    override val nextPageUrl: String? get() = next_url
+}
+
+/**
+ * 推荐小说响应（feeds 版）：比 [NovelResponse] 多首屏的 [ranking_novels]（排行榜预览头，
+ * 只第一页带）。对齐 legacy ListNovel.getRanking_novels()。
+ */
+data class NovelRecommendResponse(
+    val novels: List<Novel> = listOf(),
+    val ranking_novels: List<Novel> = listOf(),
     val next_url: String? = null
 ) : Serializable, KListShow<Novel> {
     override val displayList: List<Novel> get() = novels
@@ -894,4 +915,40 @@ data class IllustSeriesResp(
         get() = illusts ?: listOf()
     override val nextPageUrl: String?
         get() = next_url
+}
+/**
+ * 「追更列表」的一个条目 —— 注意它是一个**系列**（漫画系列 / 小说系列），不是单个作品：
+ * `v1/watchlist/manga|novel` 的响应顶层字段就叫 `series`。所以 [id] 是系列 id，
+ * 要开「最新一话」得用 [latest_content_id]（那才是作品 id）。
+ *
+ * [mask_text] 非空即「被屏蔽/下架」的占位条目：服务端此时把 [title] 给空串、[url] 给 null、
+ * [user] 的 id 给 0，只留一句说明文案（对齐 legacy WatchlistMangaAdapter.isInvalidItem 的判定）。
+ */
+data class WatchlistSeries(
+    val id: Long = 0,
+    val title: String = "",
+    /** 系列封面。被屏蔽的条目为 null。 */
+    val url: String? = null,
+    /** 非空 = 被屏蔽/下架，此时只显示这句话。 */
+    val mask_text: String? = null,
+    val published_content_count: Int = 0,
+    /** ISO 时间串；卡片只显示前 10 位（日期部分），对齐 legacy 的 substring(0, 10)。 */
+    val last_published_content_datetime: String? = null,
+    /** 最新一话的**作品** id（不是系列 id）。 */
+    val latest_content_id: Long? = null,
+    val user: User? = null,
+) : Serializable {
+
+    /** 被屏蔽/下架的占位条目（对齐 legacy isInvalidItem：标题空 + 无封面 + 有 mask + user.id=0）。 */
+    val isMasked: Boolean
+        get() = title.isEmpty() && url == null && mask_text != null && (user?.id ?: 0L) == 0L
+}
+
+data class WatchlistResponse(
+    /** 服务端字段名就是 series —— 追更列表装的是系列。 */
+    val series: List<WatchlistSeries> = listOf(),
+    val next_url: String? = null,
+) : Serializable, KListShow<WatchlistSeries> {
+    override val displayList: List<WatchlistSeries> get() = series
+    override val nextPageUrl: String? get() = next_url
 }

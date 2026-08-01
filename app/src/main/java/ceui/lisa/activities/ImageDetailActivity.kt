@@ -334,12 +334,27 @@ class ImageDetailActivity : BaseActivity<ActivityImageDetailBinding?>() {
                     handle.onAbort()
                     throw t
                 }
+                // EXIF 元数据写入（JPEG/PNG/WebP），放在 commit 之后、onAbort 作用域之外，
+                // 免得写元数据抛错误删掉已成功的文件。整段再包一层 runCatching。
+                if (ceui.pixiv.utils.ExifWriter.isEnabled()) {
+                    runCatching {
+                        ceui.pixiv.utils.ExifWriter.writeToUri(
+                            this@ImageDetailActivity,
+                            handle.uri,
+                            FileCreator.customFileName(illust, page),
+                            illust
+                        )
+                    }
+                }
                 // 与 Manager 成功分支一致地写库(fileName 用 FileCreator=模板命名,filePath 用写盘 uri)。
                 val entity = DownloadEntity().apply {
                     illustGson = Shaft.sGson.toJson(illust)
                     fileName = FileCreator.customFileName(illust, page)
                     downloadTime = System.currentTimeMillis()
                     filePath = handle.uri.toString()
+                    // v41 的 page 列 —— 与 Manager 成功分支一致，让按 (illustId, page) 的
+                    // 查询也能命中「保存这一张」写下的记录。
+                    this.page = page
                 }
                 // insertDownload 会从 illustGson 顶层 id 补上 illustId（走 v38 索引）。
                 AppDatabase.getAppDatabase(Shaft.getContext()).downloadDao().insertDownload(entity)

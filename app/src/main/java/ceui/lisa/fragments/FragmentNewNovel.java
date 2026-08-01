@@ -14,6 +14,8 @@ import ceui.lisa.activities.TemplateActivity;
 import ceui.lisa.databinding.ViewpagerWithTablayoutBinding;
 import ceui.lisa.utils.MyOnTabSelectedListener;
 import ceui.lisa.utils.Params;
+import ceui.pixiv.ui.home.RecmdNovelFeedFragment;
+import ceui.pixiv.ui.trending.HotTagsFeedFragment;
 
 public class FragmentNewNovel extends BaseFragment<ViewpagerWithTablayoutBinding> {
 
@@ -28,9 +30,13 @@ public class FragmentNewNovel extends BaseFragment<ViewpagerWithTablayoutBinding
                 Shaft.getContext().getString(R.string.recommend_illust),
                 Shaft.getContext().getString(R.string.hot_tag)
         };
+        // 两个 tab 都迁到了 feeds 框架：推荐 tab（RecmdNovelFeedFragment，autoLoad 默认即时加载）、
+        // 热门标签 tab（HotTagsFeedFragment，autoLoad=false 靠 onResume 懒加载）。故 pager 改
+        // BEHAVIOR_RESUME_ONLY_CURRENT_FRAGMENT，热标 tab 只有真正可见才发请求（对齐 legacy
+        // FragmentHotTag 的 userVisibleHint 语义，同 FragmentLeft 插画热标）。
         final Fragment[] mFragments = new Fragment[]{
-                new FragmentRecmdNovel(),
-                FragmentHotTag.newInstance(Params.TYPE_NOVEL)
+                new RecmdNovelFeedFragment(),
+                HotTagsFeedFragment.newInstance(Params.TYPE_NOVEL)
         };
         baseBind.toolbarTitle.setText(R.string.type_novel);
         baseBind.toolbar.setNavigationOnClickListener(v -> finish());
@@ -47,7 +53,8 @@ public class FragmentNewNovel extends BaseFragment<ViewpagerWithTablayoutBinding
                 return false;
             }
         });
-        baseBind.viewPager.setAdapter(new FragmentPagerAdapter(getChildFragmentManager(), 0) {
+        baseBind.viewPager.setAdapter(new FragmentPagerAdapter(getChildFragmentManager(),
+                FragmentPagerAdapter.BEHAVIOR_RESUME_ONLY_CURRENT_FRAGMENT) {
             @NonNull
             @Override
             public Fragment getItem(int i) {

@@ -1,0 +1,172 @@
+package ceui.pixiv.ui.user
+
+import android.os.Bundle
+import android.view.View
+import ceui.lisa.R
+import ceui.lisa.databinding.FragmentToolbarFeedBinding
+import ceui.lisa.http.Retro
+import ceui.lisa.models.ImageUrlsBean
+import ceui.lisa.models.IllustsBean
+import ceui.lisa.models.ProfileImageUrlsBean
+import ceui.lisa.models.TagsBean
+import ceui.lisa.models.UserBean
+import ceui.lisa.utils.Params
+import ceui.loxia.UserTagIllust
+import ceui.pixiv.feeds.FeedItem
+import ceui.pixiv.feeds.FeedPage
+import ceui.pixiv.feeds.FeedSource
+import ceui.pixiv.feeds.feedViewModels
+import ceui.pixiv.ui.common.IllustFeedFragment
+import ceui.pixiv.ui.common.IllustFeedItem
+import ceui.pixiv.ui.common.awaitFirstValue
+import ceui.pixiv.ui.common.setUpToolbar
+import ceui.pixiv.ui.common.viewBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * issue #569：某画师「按 Tag 筛选」后的插画作品列表（feeds 框架版，替代 legacy
+ * FragmentUserIllustByTag + UserIllustTagRepo + IAdapter）。
+ *
+ * 数据走网页 ajax /ajax/user/{id}/illusts/tag（app-api 无此能力），offset 翻页；把精简的网页 work
+ * 对象映射成 IllustsBean 复用标准瀑布流插画卡。列表项点进详情 / 下载时该精简 bean 缺分页图 / 原图，
+ * 由详情页与下载链路的 isFullDetail 守卫回 v1/illust/detail 补全（见 ceui.loxia.fetchFullIllustDetail）。
+ */
+class UserIllustByTagFeedFragment : IllustFeedFragment(R.layout.fragment_toolbar_feed) {
+
+    private val binding by viewBinding(FragmentToolbarFeedBinding::bind)
+
+    private val userId: Int by lazy(LazyThreadSafetyMode.NONE) {
+        requireArguments().getInt(Params.USER_ID)
+    }
+    // 命名避开 Fragment.getTag()（同 JVM 签名会被判「accidental override」）。
+    private val filterTag: String by lazy(LazyThreadSafetyMode.NONE) {
+        requireArguments().getString(Params.KEY_WORD).orEmpty()
+    }
+
+    override val feedViewModel by feedViewModels {
+        // 零捕获：source 只吃 Int userId + String tag。
+        UserIllustByTagFeedSource(userId, filterTag)
+    }
+
+    // 游标是网页 offset（"48"），不是 app-api illust nextUrl；base KDoc 要求本地/非 URL 源覆写成
+    // null，否则详情页 pager 把它当 @Url 请求 getNextIllust("48") → 404。
+    override val detailContinuationCursor: String? get() = null
+
+    // 网页 ajax 的精简 work 没有 is_bookmarked / total_bookmarks / is_followed 字段，
+    // toIllustsBean 出来全是 primitive 默认值 false/0。喂池会把当前用户刚点的收藏/关注态
+    // 盖回假值（mergeKeepingExisting 不把 false/0 当空值）——本页入口就在画师主页的标签
+    // 筛选条，刚关注完点进来立刻复现。详情页 isFullDetail 守卫会回拉全量，不缺这份。
+    override fun poolableBeansOf(item: FeedItem): List<IllustsBean> = emptyList()
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        setUpToolbar(binding, feedBinding.feedListView)
+        // 对齐 legacy getToolbarTitle：非空 tag 显示「#tag」，空 tag 退化为空标题。
+        binding.toolbarTitle.text = if (filterTag.isEmpty()) "" else "#$filterTag"
+    }
+
+    companion object {
+        @JvmStatic
+        fun newInstance(userId: Int, tag: String?): UserIllustByTagFeedFragment {
+            return UserIllustByTagFeedFragment().apply {
+                arguments = Bundle().apply {
+                    putInt(Params.USER_ID, userId)
+                    putString(Params.KEY_WORD, tag)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 按 Tag 筛选画师插画的数据源：网页 ajax（Rx → suspend via [awaitFirstValue]），offset 翻页。
+ * 每页精简 work → IllustsBean → [IllustFeedItem.fromBean]（含全局内容过滤，对齐 legacy 基类 Mapper）。
+ * 游标 = 下一页 offset（已加载条数）；works 空或已到 total 则停。零 Fragment 捕获。
+ */
+class UserIllustByTagFeedSource(
+    private val userId: Int,
+    private val tag: String,
+) : FeedSource<String> {
+
+    // 游标就是下一页 offset（编码成 String，对齐 IllustFeedFragment 固定的 String 游标类型）。
+    override suspend fun load(cursor: String?): FeedPage<String> {
+        val offset = cursor?.toIntOrNull() ?: 0
+        val resp = Retro.getWebApi()
+            .getUserIllustsByTag(userId.toLong(), tag, offset, PAGE_SIZE, "userSetting", "zh")
+            .awaitFirstValue()
+        val body = resp.body
+        val works = body?.works ?: emptyList()
+        val total = body?.total ?: 0
+        val loaded = offset + works.size
+        // gson-free 映射 + 内容过滤挪 Default，保住 load 的 main-safe 契约。
+        val items = withContext(Dispatchers.Default) {
+            works.mapNotNull { IllustFeedItem.fromBean(it.toIllustsBean(), skipMuteUserFilter = true) }
+        }
+        val next = if (works.isNotEmpty() && loaded < total) loaded.toString() else null
+        return FeedPage(items, next)
+    }
+
+    companion object {
+        private const val PAGE_SIZE = 48
+    }
+}
+
+// 网页方图缩略图路径形如 .../img-master/img/<日期>/<id>_pN_square1200.jpg,或画师自定义封面的
+// .../custom-thumb/img/<日期>/<id>_pN_custom1200.jpg。两者底下都有同一张 img-master/_master1200,
+// 故从日期路径+作品号重建标准尺寸 URL。编译一次复用(每页 48 项,别在 map 里反复 new Regex)。
+private val IMG_PATH_REGEX = Regex("/img/(.+?)_(?:square|custom|master)1200\\.\\w+")
+
+/**
+ * 网页 work → IllustsBean。务必 setVisible(true)，否则被 [ceui.lisa.core.Mapper] / feeds 内容过滤
+ * 当不可见整条过滤掉。图片走同一 i.pximg.net CDN：由方图 url 重建无裁切的 master1200（跟 app-api 同形）。
+ */
+internal fun UserTagIllust.toIllustsBean(): IllustsBean {
+    val bean = IllustsBean()
+    bean.id = id.toInt()
+    bean.title = title ?: ""
+    bean.isVisible = true
+    bean.width = width
+    bean.height = height
+    bean.page_count = if (pageCount > 0) pageCount else 1
+    bean.x_restrict = xRestrict
+    bean.illust_ai_type = aiType
+    bean.create_date = createDate
+    bean.type = when (illustType) {
+        1 -> "manga"
+        2 -> "ugoira"
+        else -> "illust"
+    }
+
+    val square = url ?: ""
+    bean.image_urls = ImageUrlsBean().apply {
+        val m = IMG_PATH_REGEX.find(square)
+        if (m != null) {
+            val rel = m.groupValues[1] // 2024/11/11/18/36/26/124200157_p0
+            medium = "https://i.pximg.net/c/540x540_70/img-master/img/${rel}_master1200.jpg"
+            large = "https://i.pximg.net/c/600x1200_90_webp/img-master/img/${rel}_master1200.jpg"
+            square_medium = square.ifEmpty { medium }
+        } else if (square.isNotEmpty()) {
+            medium = square
+            large = square
+            square_medium = square
+        }
+    }
+
+    bean.user = UserBean().apply {
+        setId(userId.toInt())
+        setName(userName ?: "")
+        // 头像:列表已带,先填上,免得点进详情(回 API 补全前)那一下是空头像占位
+        profileImageUrl?.takeIf { it.isNotEmpty() }?.let { avatar ->
+            profile_image_urls = ProfileImageUrlsBean().apply {
+                medium = avatar          // FragmentIllust / ArtistVH 读 profile_image_urls.medium
+                setPx_170x170(avatar)
+            }
+        }
+    }
+
+    // tags 兜空,避免 getTagNames()/TagAdapter 等对 null 列表崩
+    bean.tags = tags?.map { name -> TagsBean().apply { setName(name) } } ?: emptyList()
+
+    return bean
+}

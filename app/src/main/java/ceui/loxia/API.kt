@@ -115,6 +115,29 @@ interface API {
     @GET("/v1/walkthrough/illusts")
     suspend fun getWalkthroughWorks(): IllustResponse
 
+    /** 好P友(mypixiv,互关好友)的插画/漫画作品流。翻页走 nextUrl,与其它 feeds 一致。 */
+    @GET("/v2/illust/mypixiv")
+    suspend fun getNiceFriendIllust(): IllustResponse
+
+    /**
+     * 「动态」页:已关注画师的最新插画/漫画。
+     * [restrict] 取 [ceui.lisa.utils.Params] 的 TYPE_ALL / TYPE_PUBLIC / TYPE_PRIVATE,
+     * 对应页面上的 全部 / 公开 / 私人 筛选。
+     */
+    @GET("/v2/illust/follow")
+    suspend fun getFollowingIllusts(
+        @Query("restrict") restrict: String,
+    ): IllustResponse
+
+    /**
+     * 已关注画师的最新小说：「动态」页的小说模式 + TemplateActivity「关注者的小说」独立页。
+     * [restrict] 同 [getFollowingIllusts]。
+     */
+    @GET("/v1/novel/follow")
+    suspend fun getFollowingNovels(
+        @Query("restrict") restrict: String,
+    ): NovelResponse
+
     @GET("/v1/{type}/recommended?include_ranking_illusts=false&include_privacy_policy=true&filter=for_ios")
     suspend fun getHomeData(
         @Path("type") type: String,
@@ -130,6 +153,11 @@ interface API {
     suspend fun getRecmdNovels(
         @Query("include_ranking_illusts") include_ranking_illusts: Boolean = false,
     ): NovelResponse
+
+    // 推荐小说（feeds 版，替代 legacy RxJava AppApi.getRecmdNovel）：首屏带 ranking_novels
+    // 排行榜预览头（对齐 legacy include_ranking_novels=true）。
+    @GET("/v1/novel/recommended?include_privacy_policy=true&filter=for_ios&include_ranking_novels=true")
+    suspend fun getRecommendedNovelsWithRanking(): NovelRecommendResponse
 
     @GET("/webview/v2/novel")
     suspend fun getNovelText(@Query("id") id: Long): ResponseBody
@@ -155,6 +183,8 @@ interface API {
     suspend fun getUserBookmarkedNovels(
         @Query("user_id") user_id: Long,
         @Query("restrict") restrict: String,
+        /** 按收藏标签过滤（「按标签筛选」/同义词词典跳转），null = 不过滤（对齐插画侧）。 */
+        @Query("tag") tag: String? = null,
     ): NovelResponse
 
     @GET("/v1/user/novels")
@@ -179,10 +209,14 @@ interface API {
         @Query("user_id") user_id: Long,
     ): ceui.pixiv.ui.user.UserRequestPlansResponse
 
-    @GET("/v1/user/following")
+    // filter=for_android 对齐 legacy AppApi.getFollowUser：本接口此前零调用方，迁「关注列表」页
+    // (FollowUserFeedFragment) 时按 legacy 端点补齐，不影响其它页。
+    @GET("/v1/user/following?filter=for_android")
     suspend fun getFollowingUsers(
         @Query("user_id") user_id: Long,
         @Query("restrict") restrict: String,
+        /** 「跳页」用的起始偏移(offset>0 时首屏从此拉,后续 next_url 照常翻);null=从头。 */
+        @Query("offset") offset: Int? = null,
     ): UserPreviewResponse
 
     @GET("/v1/user/follower?filter=for_ios")
@@ -190,7 +224,22 @@ interface API {
         @Query("user_id") user_id: Long,
     ): UserPreviewResponse
 
-    @GET("/v1/user/mypixiv")
+    // filter=for_android 对齐 legacy AppApi.getNiceFriend：本接口此前零调用方（声明了但从没被
+    // 跑过），迁「好P友」页(NiceFriendFeedFragment)时才第一次激活它——补上 legacy 一直带着的
+    // filter。pixiv 的 filter 决定 image_urls 返回哪套变体，漏掉它用户卡的 3 张预览图可能空白。
+    // 它原先是 loxia 这组 user_preview 端点里唯一不带 filter 的（following=for_android /
+    // follower=for_ios / recommended=for_ios / related=for_android），本就是个异类。
+    /**
+     * 「追更列表」——已追的漫画/小说**系列**（响应顶层字段就是 series，见 [WatchlistResponse]）。
+     * legacy AppApi.getWatchlistManga/getWatchlistNovel 逐字对齐：路径之外不带任何 query。
+     */
+    @GET("v1/watchlist/manga")
+    suspend fun getWatchlistManga(): WatchlistResponse
+
+    @GET("v1/watchlist/novel")
+    suspend fun getWatchlistNovel(): WatchlistResponse
+
+    @GET("/v1/user/mypixiv?filter=for_android")
     suspend fun getUserPixivFriends(
         @Query("user_id") user_id: Long,
     ): UserPreviewResponse
@@ -204,6 +253,12 @@ interface API {
     @GET("/v1/user/recommended?filter=for_ios")
     suspend fun recommendedUsers(): UserPreviewResponse
 
+    /** 相关用户（某画师的相关画师推荐，对齐 legacy AppApi.getRelatedUsers）。 */
+    @GET("/v1/user/related?filter=for_android")
+    suspend fun getRelatedUsers(
+        @Query("seed_user_id") seed_user_id: Long,
+    ): UserPreviewResponse
+
     // /v1/illust/ranking?mode=day_manga&filter=for_ios
     @GET("/v1/illust/ranking?filter=for_ios")
     suspend fun getRankingIllusts(
@@ -211,6 +266,27 @@ interface API {
         // 指定日期看往期榜单（日期选择器）；null 时 Retrofit 不带该参数 = 最新一期
         @Query("date") date: String? = null,
     ): IllustResponse
+
+    // 小说排行榜（feeds 版，替代 legacy RxJava AppApi.getRankNovel）：mode 见
+    // RankNovelFeedFragment.NOVEL_MODES。legacy 带的是 filter=for_android，这里跟 loxia 侧
+    // getRankingIllusts 统一成 for_ios（小说响应无 image_urls 变体差异，两者等价）。
+    @GET("/v1/novel/ranking?filter=for_ios")
+    suspend fun getRankingNovels(
+        @Query("mode") mode: String,
+        // 指定日期看往期榜单（日期选择器）；null 时 Retrofit 不带该参数 = 最新一期
+        @Query("date") date: String? = null,
+    ): NovelResponse
+
+    // 最新作品（feeds 版，替代 legacy RxJava AppApi.getNewWorks）：全站最新投稿的插画/漫画。
+    // content_type = "illust" | "manga"。
+    @GET("/v1/illust/new?filter=for_ios")
+    suspend fun getNewIllusts(
+        @Query("content_type") contentType: String,
+    ): IllustResponse
+
+    // 最新小说（feeds 版，替代 legacy RxJava AppApi.getNewNovels）：全站最新投稿的小说。
+    @GET("/v1/novel/new")
+    suspend fun getNewNovels(): NovelResponse
 
     // 对齐 pixiv iOS app 8.6.5 实际调用——
     //   - 不再带 ?filter=for_ios（app-os: ios header 已经表态；image_urls 实测一致）

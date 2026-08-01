@@ -5,6 +5,7 @@ import static ceui.lisa.R.id.nav_slideshow;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.content.pm.PackageManager;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
@@ -25,6 +26,8 @@ import android.widget.TextView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.splashscreen.SplashScreen;
 import androidx.core.view.GravityCompat;
 import androidx.drawerlayout.widget.DrawerLayout;
@@ -37,9 +40,7 @@ import com.bumptech.glide.Glide;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.qmuiteam.qmui.widget.dialog.QMUIDialog;
 import com.qmuiteam.qmui.widget.dialog.QMUIDialogAction;
-import com.tbruyelle.rxpermissions3.RxPermissions;
 
-import java.io.File;
 
 import ceui.lisa.R;
 import ceui.lisa.core.Manager;
@@ -56,7 +57,6 @@ import ceui.lisa.utils.Dev;
 import ceui.lisa.utils.GlideUtil;
 import ceui.lisa.utils.Params;
 import ceui.lisa.utils.ReverseImage;
-import ceui.lisa.utils.ReverseWebviewCallback;
 import ceui.lisa.view.DrawerLayoutViewPager;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 import ceui.pixiv.session.SessionManager;
@@ -333,28 +333,36 @@ public class MainActivity extends BaseActivity<ActivityCoverBinding> {
     @Override
     protected void initData() {
         if (SessionManager.INSTANCE.isLoggedIn()) {
-            if (Common.isAndroidQ()) {
+            if (Common.isAndroidQ() || ContextCompat.checkSelfPermission(this,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+                // Android 10+ 无需 WRITE_EXTERNAL_STORAGE；pre-Q 已授权也直接进。
                 initFragment();
-//                startActivity(new Intent(this, ListActivity.class));
             } else {
-                new RxPermissions(mActivity)
-                        .requestEachCombined(
-                                Manifest.permission.WRITE_EXTERNAL_STORAGE
-                        )
-                        .subscribe(permission -> {
-                            if (permission.granted) {
-                                initFragment();
-                            } else {
-                                Common.showToast(mActivity.getString(R.string.access_denied));
-                                finish();
-                            }
-                        });
+                ActivityCompat.requestPermissions(this,
+                        new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                        REQUEST_CODE_STORAGE_PERMISSION);
             }
         } else {
             Intent intent = new Intent(mContext, TemplateActivity.class);
             intent.putExtra(TemplateActivity.EXTRA_FRAGMENT, "登录注册");
             startActivity(intent);
             finish();
+        }
+    }
+
+    private static final int REQUEST_CODE_STORAGE_PERMISSION = 1001;
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
+            @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CODE_STORAGE_PERMISSION) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                initFragment();
+            } else {
+                Common.showToast(getString(R.string.access_denied));
+                finish();
+            }
         }
     }
 
@@ -405,6 +413,10 @@ public class MainActivity extends BaseActivity<ActivityCoverBinding> {
                 new DrawerEntry(R.id.novel_star, R.string.string_320),
                 new DrawerEntry(R.id.watch_later, R.string.watch_later),
                 new DrawerEntry(R.id.nav_pinned_tags, R.string.pinned_tags),
+                // 精华列:各处「收藏到精华」写进 feature_table 的本地列表快照。c3f08172 侧栏
+                // 「发现」分组瘦身时被连带删掉,但它不属于搬进「发现」tab 的那批(最新/热度标签/
+                // 特辑/本月收藏/当前最热),页面和 handler 一直都在——只是没入口,存了看不了。
+                new DrawerEntry(R.id.nav_feature, R.string.string_248),
                 new DrawerEntry(R.id.watchlist, R.string.watchlist),
                 new DrawerEntry(R.id.novel_markers, R.string.core_string_novel_marker),
                 new DrawerEntry(R.id.follow_user, R.string.string_321),
@@ -645,18 +657,9 @@ public class MainActivity extends BaseActivity<ActivityCoverBinding> {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == Params.REQUEST_CODE_CHOOSE && resultCode == RESULT_OK) {
-            try {
-                Uri imageUri = data.getData();
-                File innerImageFile = Common.copyUriToImageCacheFolder(imageUri);
-                Uri innerImageFileUri = Uri.fromFile(innerImageFile);
-                if (!ReverseImage.isFileSizeOkToSearch(imageUri, ReverseImage.DEFAULT_ENGINE)) {
-                    Common.showToast(getString(R.string.string_410));
-                    return;
-                }
-                ReverseImage.reverse(innerImageFileUri,
-                        ReverseImage.DEFAULT_ENGINE, new ReverseWebviewCallback(this, innerImageFileUri));
-            } catch (Exception e) {
-                e.printStackTrace();
+            Uri imageUri = data == null ? null : data.getData();
+            if (imageUri != null) {
+                ReverseImage.searchFrom(this, imageUri, ReverseImage.DEFAULT_ENGINE, null);
             }
         }
     }

@@ -17,6 +17,15 @@
             android:overScrollMode="never" />
     </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
 
+    <!-- 首屏骨架图的容器。纯表现层：只按 FeedUiState.showFullscreenLoading 显隐(见 FeedFragment.render)。
+         具体画哪种骨架由 FeedFragment.onCreateSkeletonView 按布局决定(瀑布流 / 竖向小说卡)，
+         在 onViewCreated 塞进来；返回 null 的页面不启用骨架(转圈圈兜底)。 -->
+    <FrameLayout
+        android:id="@+id/feed_skeleton"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/feed_state_container"
         android:layout_width="wrap_content"
@@ -32,10 +41,26 @@
             android:layout_height="wrap_content"
             android:visibility="gone" />
 
+        <!-- 空态/错误态插画。运行时按状态换图(空态=empty_img 箱子 / 错误=ic_feed_error 路障锥,
+             见 FeedFragment.render);两张都是灰色描边,统一用主题色派生色 SRC_IN tint(日夜双模,
+             见 FeedFragment.onViewCreated)。src 只是布局预览的默认图。只在有 state 文案时显示,加载态隐藏。 -->
+        <ImageView
+            android:id="@+id/feed_empty_image"
+            android:layout_width="120dp"
+            android:layout_height="120dp"
+            android:layout_marginBottom="8dp"
+            android:importantForAccessibility="no"
+            android:scaleType="fitCenter"
+            android:src="@mipmap/empty_img"
+            android:visibility="gone" />
+
+        <!-- gravity=center：错误态是「具体原因\n点击重试」两行（FeedFragment.render），
+             不设的话第二行在 wrap_content 宽度内左对齐，歪在插画正下方。 -->
         <TextView
             android:id="@+id/feed_state_text"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:gravity="center"
             android:padding="16dp"
             android:textColor="?android:attr/textColorSecondary"
             android:textSize="14sp"

@@ -10,16 +10,19 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.RecyclerView
-import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import androidx.viewbinding.ViewBinding
 import ceui.lisa.R
+import ceui.lisa.activities.Shaft
 import ceui.lisa.activities.UActivity
 import ceui.lisa.activities.VActivity
 import ceui.lisa.core.Container
 import ceui.lisa.core.PageData
 import ceui.lisa.database.IllustHistoryEntity
+import ceui.lisa.helper.StaggeredManager
 import ceui.lisa.models.IllustsBean
+import ceui.lisa.utils.DensityUtil
 import ceui.lisa.utils.Params
+import ceui.lisa.view.SpacesItemDecoration
 import ceui.pixiv.feeds.FeedFragment
 import ceui.pixiv.feeds.FeedItem
 import ceui.pixiv.feeds.FeedRenderer
@@ -27,8 +30,12 @@ import ceui.pixiv.feeds.feedViewModels
 import ceui.pixiv.feeds.updateItems
 import com.qmuiteam.qmui.widget.dialog.QMUIDialog
 import com.qmuiteam.qmui.widget.dialog.QMUIDialogAction
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 /**
  * 浏览历史「插画/漫画」「小说」tab（feeds 框架版）。
@@ -45,20 +52,39 @@ class FragmentHistoryList : FeedFragment(), SelectableHistoryTab {
     private val searchVm: HistorySearchSharedViewModel by activityViewModels()
     private val selectionVm: HistorySelectionViewModel by viewModels()
 
-    override val feedViewModel by feedViewModels {
+    // 懒加载:三 tab 在同一 ViewPager(BEHAVIOR_RESUME_ONLY_CURRENT_FRAGMENT),只在 tab 真正
+    // 可见(首次 RESUMED)才拉,避免开页就并发三次网络请求。
+    override val feedViewModel by feedViewModels(autoLoad = false) {
         HistoryFeedSource(historyType, searchVm)
+    }
+
+    /** 时间格式化器:renderer 复用,别每次 onBind 都 new SimpleDateFormat。随 fragment 重建拿到当前 locale。 */
+    internal val historyTimeFormat by lazy {
+        SimpleDateFormat(getString(R.string.string_350), Locale.getDefault())
     }
 
     override fun onCreateRenderers(): List<FeedRenderer<out FeedItem, out ViewBinding>> =
         listOf(historyIllustRenderer(), historyNovelRenderer())
 
     override fun onCreateLayoutManager(): RecyclerView.LayoutManager {
-        val spanCount = if (historyType == TYPE_NOVEL) 1 else 2
-        return StaggeredGridLayoutManager(spanCount, StaggeredGridLayoutManager.VERTICAL)
+        // 插画历史跟随用户「每行几列」设置（与全仓插画瀑布流同源，见 IllustFeedFragment）——
+        // 曾经这里硬编码成 2，是唯一一条自成一派、无视该设置的插画列表。小说历史是竖向单列卡。
+        // 用 StaggeredManager 而不是裸 StaggeredGridLayoutManager：后者存在的理由就是吞掉
+        // AOSP predictive-layout 在 fling + 插页同帧时的内部崩溃。
+        val spanCount = if (historyType == TYPE_NOVEL) 1 else Shaft.sSettings.lineCount
+        return StaggeredManager(spanCount, RecyclerView.VERTICAL)
     }
 
     override fun onListReady(listView: RecyclerView) {
         listView.itemAnimator = null
+        // 插画历史的间距对齐全站其它插画瀑布流(IllustFeedFragment 同款 8dp SpacesItemDecoration:
+        // 按 lineCount 分档给左/中/右不同的左右偏移,边缘 8dp、中缝 8dp)。原先是靠 cell_history_illust_v3
+        // 自带的 5dp layout_margin 撑间距 —— 比全站标准窄一圈、几乎贴着屏幕边,且不跟 lineCount 走。
+        // 小说历史是单列:SpacesItemDecoration 按 spanIndex 算左右偏移,单列会算出左 8dp/右 4dp 的
+        // 偏心,故不挂,继续用 cell_history_novel_v3 自带的 margin。
+        if (historyType != TYPE_NOVEL) {
+            listView.addItemDecoration(SpacesItemDecoration(DensityUtil.dp2px(8.0f)))
+        }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -145,7 +171,10 @@ class FragmentHistoryList : FeedFragment(), SelectableHistoryTab {
         if (entities.isEmpty()) { onComplete(0); return }
         val ids = entities.map { it.illustID }.toSet()
         viewLifecycleOwner.lifecycleScope.launch {
-            deleteHistoryEntities(historyType, entities)
+            // 删除本体不随 view 生死：点完删除立刻退出页面会取消本协程，把逐条删除拦腰斩断，
+            // 剩余条目本地/远端都没删、下次进来「复活」。NonCancellable 保证这一批删完；
+            // 之后的列表更新才归 view 管，view 没了协程在此结束即可。
+            withContext(NonCancellable) { deleteHistoryEntities(historyType, entities) }
             if (view == null) return@launch
             feedViewModel.removeItems { item ->
                 (item as? HistoryIllustFeedItem)?.entity?.illustID in ids ||

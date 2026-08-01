@@ -83,6 +83,24 @@ class FeedViewModelTest {
     }
 
     @Test
+    fun `loadMore is single-flight even before the first job runs`() = runTest(dispatcher) {
+        val source = FakeSource(listOf(listOf(Row(1)), listOf(Row(2)), listOf(Row(3))))
+        val vm = FeedViewModel(source)
+        advanceUntilIdle()
+        val countAfterRefresh = source.loadCount
+
+        // 同步连调两次：StandardTestDispatcher（非 immediate）下第一个 job 还没跑到
+        // append=Loading 提交，状态快照守卫看不见它——必须由 appendJob.isActive 挡住第二发，
+        // 否则会放进两个 job 重复拉同一页（onNearEnd 在一次布局里连触即此形态）
+        vm.loadMore()
+        vm.loadMore()
+        advanceUntilIdle()
+
+        assertEquals(countAfterRefresh + 1, source.loadCount)
+        assertEquals(listOf(Row(1), Row(2)), vm.uiState.value.items)
+    }
+
+    @Test
     fun `append error stops auto load until retry`() = runTest(dispatcher) {
         val source = FakeSource(listOf(listOf(Row(1)), listOf(Row(2))), failOn = 1)
         val vm = FeedViewModel(source)
@@ -185,8 +203,8 @@ class FeedViewModelTest {
         assertEquals(listOf(Row(1)), state.items)
         assertTrue(state.reachedEnd)
         assertEquals(LoadState.Idle, state.append)
-        // 追载止步于上限（5 跳），不会翻完全部 12 页
-        assertEquals(countAfterRefresh + 5, source.loadCount)
+        // 追载止步于当前上限（2 跳），不会翻完全部 12 页
+        assertEquals(countAfterRefresh + 2, source.loadCount)
     }
 
     @Test
@@ -214,8 +232,8 @@ class FeedViewModelTest {
         assertTrue(state.items.isEmpty())
         assertTrue(state.reachedEnd)
         assertTrue(state.showEmptyState)
-        // 首页 + 5 跳追载后收手
-        assertEquals(6, source.loadCount)
+        // 首页 + 2 跳追载后收手
+        assertEquals(3, source.loadCount)
     }
 
     @Test
@@ -352,6 +370,97 @@ class FeedViewModelTest {
         assertEquals(listOf(Row(2, "liked")), vm.uiState.value.items)
     }
 
+    @Test
+    fun `adoptCursorAndMutateItems commits cursor and structural edit together`() = runTest(dispatcher) {
+        val vm = FeedViewModel(FakeSource(listOf(listOf(Row(1, "loading")))))
+        advanceUntilIdle()
+        val versionBefore = vm.uiState.value.structureVersion
+
+        vm.adoptCursorAndMutateItems(cursor = 7) { rows ->
+            rows.map { (it as Row).copy(text = "loaded") } + Row(2, "related")
+        }
+
+        val state = vm.uiState.value
+        assertEquals(listOf(Row(1, "loaded"), Row(2, "related")), state.items)
+        assertFalse("新游标应重新开启分页", state.reachedEnd)
+        assertEquals("旧前缀条目被替换，必须推进结构版本", versionBefore + 1, state.structureVersion)
+        assertEquals(7, vm.currentCursor)
+    }
+
+    /**
+     * 零变化的编辑必须真的免费：不换 items 实例、不推进 structureVersion。
+     *
+     * 否则 no-op 也会造出等价新列表 → 一轮全量 diff + 让 structureVersion 的增量消费方
+     *（IllustFeedPoolSync）全表重扫。这不是理论情形：本页自己发起的收藏会经 LIKED_* 广播
+     * 绕回自己，而 `withBookmarked` / `withFollowed` 在已是目标态时原样返回 —— 每次点赞
+     * 都会撞上这条路径。
+     */
+    @Test
+    fun `no-op updateItems keeps the list instance and structureVersion`() = runTest(dispatcher) {
+        val vm = FeedViewModel(FakeSource(listOf(listOf(Row(1, "a"), Row(2, "b")))))
+        advanceUntilIdle()
+
+        val itemsBefore = vm.uiState.value.items
+        val versionBefore = vm.uiState.value.structureVersion
+
+        // transform 原样返回（幂等 withBookmarked 的形状）
+        vm.updateItems(Row::class.java) { it }
+        assertSame("零变化不该换 items 实例", itemsBefore, vm.uiState.value.items)
+        assertEquals("零变化不该推进 structureVersion", versionBefore, vm.uiState.value.structureVersion)
+
+        // 谓词没命中任何条目的删除，同样免费
+        vm.removeItems { it.feedKey == 999 }
+        assertSame(itemsBefore, vm.uiState.value.items)
+        assertEquals(versionBefore, vm.uiState.value.structureVersion)
+
+        // 对照：真的改了才推进
+        vm.updateItems(Row::class.java) { row -> if (row.id == 2) row.copy(text = "liked") else row }
+        assertEquals(versionBefore + 1, vm.uiState.value.structureVersion)
+    }
+
+    /**
+     * refreshGeneration 只认「整代替换」：refresh 的每次整代提交 +1，其余编辑一律不动。
+     *
+     * 这是 FeedFragment 绕开跨代 diff 的唯一信号。**不能拿 structureVersion 顶替**——点赞/删除
+     * 也会推进 structureVersion，用它当整代信号会让每次点赞都把列表清表回顶。
+     */
+    @Test
+    fun `refreshGeneration only advances on whole-generation commits`() = runTest(dispatcher) {
+        val vm = FeedViewModel(
+            FakeSource(listOf(listOf(Row(1, "a"), Row(2, "b")), listOf(Row(3, "c"))))
+        )
+        advanceUntilIdle()
+        val genAfterFirstLoad = vm.uiState.value.refreshGeneration
+        assertEquals("首屏是一次整代提交", 1, genAfterFirstLoad)
+
+        // 翻页：纯尾部追加,不是换代
+        vm.loadMore()
+        advanceUntilIdle()
+        assertEquals(genAfterFirstLoad, vm.uiState.value.refreshGeneration)
+
+        // 点赞/就地改：structureVersion 会动,代号不能动
+        val versionBefore = vm.uiState.value.structureVersion
+        vm.updateItems(Row::class.java) { row -> if (row.id == 1) row.copy(text = "liked") else row }
+        assertEquals(versionBefore + 1, vm.uiState.value.structureVersion)
+        assertEquals(
+            "点赞不是换代——推进了代号会让列表被清表回顶",
+            genAfterFirstLoad, vm.uiState.value.refreshGeneration,
+        )
+
+        // 删除一条：同上
+        vm.removeItems { it.feedKey == 2 }
+        assertEquals(genAfterFirstLoad, vm.uiState.value.refreshGeneration)
+
+        // 追加外部条目(详情页续拉回传)：同上
+        vm.appendItems(listOf(Row(99, "z")))
+        assertEquals(genAfterFirstLoad, vm.uiState.value.refreshGeneration)
+
+        // 下拉刷新：换代
+        vm.refresh()
+        advanceUntilIdle()
+        assertEquals(genAfterFirstLoad + 1, vm.uiState.value.refreshGeneration)
+    }
+
     // ── 本地优先（FeedSource.loadFromCache）──────────────────────────────────
 
     /**
@@ -363,9 +472,13 @@ class FeedViewModelTest {
         var cachedPage: FeedPage<Int>? = null,
         var failNetworkRefresh: Boolean = false,
         private val networkGate: CompletableDeferred<Unit>? = null,
+        /** 模拟「启动时自动刷新」设置项（issue #955）：false=命中快照就停在快照上。 */
+        private val autoRefreshAfterCacheHit: Boolean = true,
     ) : FeedSource<Int> {
         var loadFromCacheCount = 0
         var firstPageNetworkCount = 0
+
+        override fun refreshAfterCacheHit(): Boolean = autoRefreshAfterCacheHit
 
         override suspend fun loadFromCache(): FeedPage<Int>? {
             loadFromCacheCount++
@@ -473,6 +586,55 @@ class FeedViewModelTest {
     }
 
     @Test
+    fun `itemsFromCache marks only the cache generation`() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val source = FakeCacheableSource(
+            networkPages = listOf(listOf(Row(10), Row(11))),
+            cachedPage = FeedPage(listOf(Row(1), Row(2)), 1),
+            networkGate = gate,
+        )
+        val vm = FeedViewModel(source)
+        advanceUntilIdle()
+
+        // 缓存那一代：条目来自磁盘快照。副作用消费方（IllustFeedPoolSync 喂 ObjectPool / 关注态）
+        // 靠这个字段整代跳过——重放旧快照会把用户刚点的收藏 / 关注盖回去。
+        assertTrue(vm.uiState.value.itemsFromCache)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        // 网络那一代是真正下行的新鲜数据，门放开
+        assertFalse(vm.uiState.value.itemsFromCache)
+    }
+
+    @Test
+    fun `refresh failure keeps itemsFromCache so stale beans stay gated`() = runTest(dispatcher) {
+        // 回归测：itemsFromCache 曾是 showingCache 那个存储字段，刷新失败时被手动归零，而 items
+        // 仍是快照那一代 —— 消费方于是把陈旧 bean 当新鲜数据放行，恰好在离线（本地优先最该起作用
+        // 的场景）把收藏 / 关注态盖回去。「这一代来自哪」是事实（itemsFromCache），「是否更新中」
+        // 是结论（showingCache）：刷新停在 Error 只该让后者变 false。
+        val source = FakeCacheableSource(
+            networkPages = listOf(listOf(Row(10))),
+            cachedPage = FeedPage(listOf(Row(1), Row(2)), 1),
+            failNetworkRefresh = true,
+        )
+        val vm = FeedViewModel(source)
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals(listOf(Row(1), Row(2)), state.items) // 屏幕上这一代仍是快照
+        assertTrue(state.refresh is LoadState.Error)
+        assertTrue(state.itemsFromCache) // 事实不变：这批数据依旧来自磁盘
+        assertFalse(state.showingCache) // 结论变了：不再是「更新中」
+
+        // 网络恢复后下拉刷新：新一代是网络数据，门放开
+        source.failNetworkRefresh = false
+        vm.refresh()
+        advanceUntilIdle()
+        assertEquals(listOf(Row(10)), vm.uiState.value.items)
+        assertFalse(vm.uiState.value.itemsFromCache)
+    }
+
+    @Test
     fun `cache restore failure falls through to network without crashing`() = runTest(dispatcher) {
         // loadFromCache（跑用户 mapper）在恢复态抛错，绝不能崩：必须被吞、照常走网络首屏
         val source = object : FeedSource<Int> {
@@ -519,5 +681,58 @@ class FeedViewModelTest {
         advanceUntilIdle()
         assertEquals(listOf(Row(10), Row(11), Row(12)), vm.uiState.value.items)
         assertTrue(vm.uiState.value.reachedEnd)
+    }
+
+    // ── 启动时不自动刷新（FeedSource.refreshAfterCacheHit，issue #955）────────────
+
+    @Test
+    fun `cache hit stays on snapshot when auto refresh is off`() = runTest(dispatcher) {
+        val source = FakeCacheableSource(
+            networkPages = listOf(listOf(Row(10), Row(11)), listOf(Row(12))),
+            cachedPage = FeedPage(listOf(Row(1), Row(2)), 1),
+            autoRefreshAfterCacheHit = false,
+        )
+        val vm = FeedViewModel(source)
+        advanceUntilIdle()
+
+        // 冷启停在磁盘快照上：一次网络首屏都没发，也不留「刷新中」的尾巴
+        val state = vm.uiState.value
+        assertEquals(listOf(Row(1), Row(2)), state.items)
+        assertEquals(0, source.firstPageNetworkCount)
+        assertEquals(LoadState.Idle, state.refresh)
+        assertTrue(state.hasLoadedOnce)   // ColdStartSplashGate 靠它放行开屏动画
+        assertFalse(state.showFullscreenLoading)
+        assertFalse(state.showEmptyState)
+        // 这一代仍然来自磁盘：副作用消费方靠它门控，不能因为「不刷新了」就抹掉
+        assertTrue(state.itemsFromCache)
+        assertFalse(state.showingCache)   // 没有网络刷新在飞，不该显示「更新中」
+
+        // 快照的游标照常能往后翻
+        vm.loadMore()
+        advanceUntilIdle()
+        assertEquals(listOf(Row(1), Row(2), Row(12)), vm.uiState.value.items)
+
+        // 用户下拉刷新才换新一批
+        vm.refresh()
+        advanceUntilIdle()
+        assertEquals(1, source.firstPageNetworkCount)
+        assertEquals(listOf(Row(10), Row(11)), vm.uiState.value.items)
+        assertFalse(vm.uiState.value.itemsFromCache)
+    }
+
+    @Test
+    fun `auto refresh off still loads network when cache misses`() = runTest(dispatcher) {
+        // 没有快照就没有内容可停留，开关不该把首屏一起关掉（否则冷启是张空白页）
+        val source = FakeCacheableSource(
+            networkPages = listOf(listOf(Row(10))),
+            cachedPage = null,
+            autoRefreshAfterCacheHit = false,
+        )
+        val vm = FeedViewModel(source)
+        advanceUntilIdle()
+
+        assertEquals(1, source.firstPageNetworkCount)
+        assertEquals(listOf(Row(10)), vm.uiState.value.items)
+        assertEquals(LoadState.Idle, vm.uiState.value.refresh)
     }
 }

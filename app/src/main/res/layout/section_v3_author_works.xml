@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  作者其他作品横向条。关键:横向 RecyclerView 全出血(match_parent、外层容器不加横向 padding)+ 自带
+  12dp 内边距 + clipToPadding=false。静止时首/尾卡完整停在 12dp 内容边距处(与标题对齐、不被裁切),
+  滑动中卡片画进 padding 区域贴满整个屏幕宽。padding 必须挂在 RV 自身而非外层容器,否则滑动时会被
+  容器边界裁掉。
+-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingHorizontal="12dp"
     android:paddingBottom="18dp">
 
     <LinearLayout
@@ -12,7 +17,8 @@
         android:layout_height="wrap_content"
         android:layout_marginBottom="12dp"
         android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp">
 
         <TextView
             android:id="@+id/author_works_label"
@@ -48,9 +54,8 @@
         android:id="@+id/author_works_rv"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginHorizontal="-8dp"
         android:clipToPadding="false"
         android:nestedScrollingEnabled="false"
         android:overScrollMode="never"
-        android:paddingHorizontal="8dp" />
+        android:paddingHorizontal="12dp" />
 </LinearLayout>

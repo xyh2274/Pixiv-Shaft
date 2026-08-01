@@ -16,7 +16,7 @@ import ceui.lisa.R
 import ceui.lisa.utils.Common
 import ceui.lisa.models.IllustsBean
 import com.blankj.utilcode.util.ImageUtils
-import com.hjq.toast.ToastUtils
+import com.hjq.toast.Toaster
 import timber.log.Timber
 import java.io.File
 import java.io.FileInputStream
@@ -62,14 +62,14 @@ fun saveImageToGallery(context: Context, imageFile: File, displayName: String, i
         if (illust != null) {
             ceui.pixiv.utils.ExifWriter.writeToFile(imageFile, illust)
         }
-        ToastUtils.show(context.getString(R.string.string_181))
+        Toaster.show(context.getString(R.string.string_181))
     }.onFailure { ex ->
         when (ex) {
             is IOException -> Timber.e("SaveImage IOException while saving image: ${ex.message}")
             is SecurityException -> Timber.e("SaveImage SecurityException: Permission issue: ${ex.message}")
             else -> Timber.e("SaveImage Unexpected error: ${ex.message}")
         }
-        ToastUtils.show(context.getString(R.string.save_image_failed, ex.message ?: ex.javaClass.simpleName))
+        Toaster.show(context.getString(R.string.save_image_failed, ex.message ?: ex.javaClass.simpleName))
     }
 }
 

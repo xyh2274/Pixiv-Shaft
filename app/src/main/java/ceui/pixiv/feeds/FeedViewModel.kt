@@ -98,21 +98,30 @@ class FeedViewModel<Cursor : Any>(
             }
 
             if (cached != null && cached.items.isNotEmpty()) {
+                // 数据源说「命中快照就别再自动刷了」（如首页推荐关掉了启动自动刷新，issue #955）：
+                // 这一代快照就是终态，refresh 直接收成 Idle，下面的网络段整段跳过。
+                val stayOnCache = !source.refreshAfterCacheHit()
                 nextCursor = cached.nextCursor
                 _uiState.update {
                     it.copy(
                         items = cached.items,
-                        // refresh 保持 Loading 表示网络刷新仍在下面进行；render 现成逻辑
-                        // isRefreshing = refresh is Loading && hasLoadedOnce 让全屏 loading
+                        // 常规路径下 refresh 保持 Loading 表示网络刷新仍在下面进行；render 现成
+                        // 逻辑 isRefreshing = refresh is Loading && hasLoadedOnce 让全屏 loading
                         // 让位给「内容 + 顶部刷新圈」。缓存旧游标翻页的竞态由 loadMore 现有的
                         // `refresh is Loading → return` 守卫免费挡住。
-                        refresh = LoadState.Loading,
+                        // stayOnCache 时没有后续网络段，直接收成 Idle：既不留假的转圈，也让
+                        // 快照的游标立刻可以翻页。
+                        refresh = if (stayOnCache) LoadState.Idle else LoadState.Loading,
                         append = LoadState.Idle,
                         reachedEnd = cached.nextCursor == null,
                         hasLoadedOnce = true,
-                        showingCache = true,
+                        // 停在快照上时也**照样**置 true：这一代确实来自磁盘，副作用消费方
+                        //（IllustFeedPoolSync 喂 ObjectPool / 关注态）靠它门控，抹掉就会让陈旧
+                        // bean 把更新的收藏 / 关注态盖回去。
+                        itemsFromCache = true,
                         // 整代替换：磁盘快照的条目实例与之前任何一代都无关
                         structureVersion = it.structureVersion + 1,
+                        refreshGeneration = it.refreshGeneration + 1,
                     )
                 }
                 val displayMs = (System.nanoTime() - refreshStartNanos) / 1_000_000
@@ -120,6 +129,10 @@ class FeedViewModel<Cursor : Any>(
                     "feeds: 本地优先数据已展示，距 refresh() 发起 %dms（%d 条）",
                     displayMs, cached.items.size,
                 )
+                if (stayOnCache) {
+                    Timber.d("feeds: 启动自动刷新已关闭，停在磁盘快照上，等用户下拉刷新")
+                    return@launch
+                }
             } else {
                 _uiState.update { it.copy(refresh = LoadState.Loading, append = LoadState.Idle) }
                 if (coldStart) {
@@ -150,9 +163,10 @@ class FeedViewModel<Cursor : Any>(
                         refresh = LoadState.Idle,
                         reachedEnd = freshCursor == null || hopCapExhausted,
                         hasLoadedOnce = true,
-                        showingCache = false,
+                        itemsFromCache = false,
                         // 整代替换：新一代网络首屏与屏幕上的旧条目实例无关
                         structureVersion = it.structureVersion + 1,
+                        refreshGeneration = it.refreshGeneration + 1,
                     )
                 }
             } catch (ex: CancellationException) {
@@ -161,9 +175,14 @@ class FeedViewModel<Cursor : Any>(
                 Timber.e(ex)
                 // 已用缓存兜底（items 非空）时：不覆盖内容，只置 refresh=Error，由 render 的
                 // 「有内容刷新失败」一次性 Toast 提示；showFullscreenError 要求 items 为空，故缓存内容
-                // 不被顶成全屏错误——离线冷启也能继续浏览上次的首屏。showingCache 归 false：它的语义是
-                //「显示缓存且刷新仍在进行」，刷新已停在 Error 就不再成立（内容仍在，只是不再是「更新中」）。
-                _uiState.update { it.copy(refresh = LoadState.Error(ex), showingCache = false) }
+                // 不被顶成全屏错误——离线冷启也能继续浏览上次的首屏。
+                //
+                // [FeedUiState.itemsFromCache] 刻意**不动**：屏幕上这一代仍然是磁盘快照，只是不再
+                // 「更新中」了。「显示缓存且刷新仍在进行」由派生的 [FeedUiState.showingCache] 表达，
+                // refresh 停在 Error 它自然为 false，无需在此手动归零——手动归零会把「这一代来自缓存」
+                // 这个事实抹掉，而副作用消费方（IllustFeedPoolSync 喂 ObjectPool / 关注态）正是靠它
+                // 门控的，抹掉就会在离线时把陈旧 bean 当新鲜数据放行、把更新的收藏 / 关注态盖回去。
+                _uiState.update { it.copy(refresh = LoadState.Error(ex)) }
             }
         }
     }
@@ -183,9 +202,12 @@ class FeedViewModel<Cursor : Any>(
         // Loading 防重入；Error 停手等用户点重试
         if (current.append !is LoadState.Idle) return
         val firstCursor = nextCursor ?: return
-        // 单飞守卫成立依赖 viewModelScope 是 Dispatchers.Main.immediate：launch 会同步跑到第一个
-        // 挂起点，append=Loading 在本函数返回前就提交，挡住紧接着的同步 onNearEnd 重入。若哪天把
-        // 调度器换成非 immediate 的 Main，这里会放进第二个 appendJob 把第一个悬空——改前先想清楚。
+        // 单飞的硬保证：上一个 appendJob 还活着（含已 launch 但尚未跑到 append=Loading 提交）就
+        // 直接返回。上面的状态快照检查挡不住这个窗口——它依赖「viewModelScope 是 Main.immediate、
+        // launch 同步跑到第一个挂起点」这个调度器行为，换成非 immediate 调度器（单测的
+        // StandardTestDispatcher 就是）同步重入会放进第二个 job 把第一个悬空。查 job 存活与
+        // 调度器无关，两层守卫叠加后重入在任何调度器下都安全。
+        if (appendJob?.isActive == true) return
         appendJob = viewModelScope.launch {
             _uiState.update { it.copy(append = LoadState.Loading) }
             try {
@@ -238,6 +260,32 @@ class FeedViewModel<Cursor : Any>(
     }
 
     /**
+     * 原子地交接游标并编辑列表。详情页的“某区块首次可见 → 填区块状态 + 追加首批卡片 +
+     * 开启后续分页”必须作为一个状态提交，否则连续的 appendItems / adoptCursor /
+     * updateItems 会让 Fragment 连收三份 state、安排两轮无意义 diff。
+     */
+    fun adoptCursorAndMutateItems(
+        cursor: Cursor?,
+        edit: (List<FeedItem>) -> List<FeedItem>,
+    ) {
+        appendJob?.cancel()
+        nextCursor = cursor
+        _uiState.update { state ->
+            val next = edit(state.items)
+            state.copy(
+                items = next,
+                append = LoadState.Idle,
+                reachedEnd = cursor == null,
+                structureVersion = if (next !== state.items) {
+                    state.structureVersion + 1
+                } else {
+                    state.structureVersion
+                },
+            )
+        }
+    }
+
+    /**
      * 懒加载触发点：还没成功加载过首屏且当前没有在刷新时才发起加载。
      * `feedViewModels(autoLoad = false)` 的 VM 由 [FeedFragment.onResume] 自动调用，
      * 页面无需手写（约定闭环见 [feedViewModels] 文档）。
@@ -275,13 +323,24 @@ class FeedViewModel<Cursor : Any>(
      * [FeedUiState.structureVersion] 自增，强制增量消费方（如 IllustFeedPoolSync）全量重扫。
      * 已知是纯尾部追加（旧前缀条目引用保证不变，如 `existing + fresh`）的调用方可传 false，
      * 让消费方只需扫描新增的尾部——[appendItems] 已经这样做，其余调用方保持默认。
+     *
+     * [edit] 原样返回入参列表（同一实例）即视为「什么也没改」：不换 items、不推进
+     * structureVersion、不发新状态。零变化的编辑因此是真正免费的——否则一次 no-op 也会造出
+     * 等价新列表，白白触发一轮全量 diff + 让下游（[FeedUiState.structureVersion] 的消费方）
+     * 全表重扫。本页自己发起的收藏经广播绕回自己就是这种 no-op，很常见。
      */
     fun mutateItems(structural: Boolean = true, edit: (List<FeedItem>) -> List<FeedItem>) {
-        _uiState.update {
-            it.copy(
-                items = edit(it.items),
-                structureVersion = if (structural) it.structureVersion + 1 else it.structureVersion,
-            )
+        _uiState.update { state ->
+            val next = edit(state.items)
+            if (next === state.items) {
+                state
+            } else {
+                state.copy(
+                    items = next,
+                    structureVersion =
+                        if (structural) state.structureVersion + 1 else state.structureVersion,
+                )
+            }
         }
     }
 
@@ -300,22 +359,42 @@ class FeedViewModel<Cursor : Any>(
         }
     }
 
-    /** 就地更新某一类条目（点赞 / 收藏切换等），不触发网络重载。 */
+    /**
+     * 就地更新某一类条目（点赞 / 收藏切换等），不触发网络重载。
+     *
+     * [transform] 返回入参本身（同一实例）即「这条没变」；全表都没变时整次调用不产生任何状态变更
+     *（见 [mutateItems]）。所以 transform 应当在已是目标态时原样返回——`withBookmarked` /
+     * `withFollowed` 都是这么写的。
+     */
     fun <T : FeedItem> updateItems(itemClass: Class<T>, transform: (T) -> T) {
         mutateItems { list ->
-            list.map { item ->
-                if (itemClass.isInstance(item)) transform(itemClass.cast(item)) else item
+            // Copy-on-write：命中改动前不分配。最常见的调用形态是 like 广播绕回本页——transform
+            // 幂等原样返回、零条目真的变（见 withBookmarked / withFollowed），此时该原样返回同一
+            // 实例（[mutateItems] 据此判定「什么也没改」而不发新状态）。用 list.map 则每次都造一个
+            // 等价新列表再丢掉，白白触发一轮全表 diff + structureVersion 消费方全表重扫。
+            var mutated: ArrayList<FeedItem>? = null
+            list.forEachIndexed { index, item ->
+                if (itemClass.isInstance(item)) {
+                    val updated = transform(itemClass.cast(item))
+                    if (updated !== item) {
+                        (mutated ?: ArrayList(list).also { mutated = it })[index] = updated
+                    }
+                }
             }
+            mutated ?: list
         }
     }
 
     fun removeItems(predicate: (FeedItem) -> Boolean) {
-        mutateItems { list -> list.filterNot(predicate) }
+        mutateItems { list ->
+            val next = list.filterNot(predicate)
+            if (next.size == list.size) list else next
+        }
     }
 
     companion object {
         /** 连续零新条目页的追载上限，防止异常数据导致无限翻页。 */
-        private const val MAX_EMPTY_PAGE_HOPS = 5
+        private const val MAX_EMPTY_PAGE_HOPS = 2
     }
 }
 
@@ -331,7 +410,7 @@ inline fun <reified T : FeedItem> FeedViewModel<*>.updateItems(noinline transfor
  * override val feedViewModel by feedViewModels {
  *     // 先把 Fragment 属性取成局部值再给 lambda 用（零捕获约定，见下）
  *     val userId = userId
- *     PixivFeedSource({ Client.appApi.getUserIllusts(userId) }) { resp, _ -> ... }
+ *     pixivFeedSource({ Client.appApi.getUserIllusts(userId) }) { resp, _ -> ... }
  * }
  * ```
  *
